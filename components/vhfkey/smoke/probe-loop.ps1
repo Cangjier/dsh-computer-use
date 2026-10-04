@@ -1,4 +1,4 @@
-# probe-loop.ps1 — try the virtual mouse every few seconds and log whether it lands.
+﻿# probe-loop.ps1 — try the virtual mouse every few seconds and log whether it lands.
 #
 # The device worked earlier in the session and stopped, and the one thing that changed is whether a console
 # session was driving the pointer. A console client that tracks its own cursor can overwrite a position it did

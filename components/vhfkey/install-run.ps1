@@ -1,4 +1,4 @@
-﻿# Install the virtual HID keyboard, in the order that matters.
+﻿﻿# Install the virtual HID keyboard, in the order that matters.
 #
 # Two driver defects were found by crashing this machine, and both are now checked before anything is
 # loaded:

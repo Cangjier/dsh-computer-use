@@ -1,4 +1,4 @@
-# monitor.ps1 — log whether the virtual mouse moves the pointer, alongside the console connection count.
+﻿# monitor.ps1 — log whether the virtual mouse moves the pointer, alongside the console connection count.
 #
 # Written to avoid the mistake that invalidated an earlier run: two copies of a previous probe both parked
 # the cursor at the same spot every few seconds, so they fought each other and every measurement taken while

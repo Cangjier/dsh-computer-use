@@ -68,10 +68,10 @@ DSH 决定做什么、点哪里、做没做对  →  computer_* 工具确定性�
 ## 安装
 
 ```powershell
-# 用插件管理器，spec 指向本仓库
-#   plugin_manager install_bundle  target = C:\Users\Admin\Documents\GitHub\dsh-computer-use
+# 用插件管理器，spec 指向本仓库（把 <本仓库路径> 换成本机的实际路径）
+#   plugin_manager install_bundle  target = <本仓库路径>
 # 或手工：profile 的 package.json 加依赖与 bundle 行
-#   "dsh-computer-use": "link:C:/Users/Admin/Documents/GitHub/dsh-computer-use"
+#   "dsh-computer-use": "link:<本仓库路径，正斜杠即可>"
 ```
 
 装好后 `computer_*` 工具当场可用。**改插件源码后需要重启 DSH**：Node 按路径缓存 ES 模块，重新启用插件不会重新导入。
@@ -98,10 +98,14 @@ computer_locate {action:"read", handle:123456, region:"100,200,600,80"}   # 读�
 - **没有例程**：每次调用一步，插件无法撤销一串操作。
 - 组件里 `install.ps1` 与 `iterate.ps1` 仍引用改名前（vhfkey→vhfhid）的二进制名，**当前可用入口是 `install-run.ps1`**；`clean-install.ps1` 负责从干净状态重装。
 
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
+
 ## 自检
 
 ```bash
-node --test "tests/*.test.mjs"      # 42 项：工具面不变量、config、纯参数拒绝、OCR 纯函数、坐标与键位
+node --test "tests/*.test.mjs"      # 43 项：工具面不变量、config、纯参数拒绝、OCR 纯函数、坐标与键位、脚本编码
 node src/bin/surface-report.mjs     # 常驻 schema 字节账与 action 行预算
 ```
 

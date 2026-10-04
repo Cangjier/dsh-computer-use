@@ -1,4 +1,4 @@
-# post-reboot-verify.ps1 — reinstall and verify both virtual devices after a reboot, then report by email.
+﻿﻿# post-reboot-verify.ps1 — reinstall and verify both virtual devices after a reboot, then report by email.
 #
 # The failures this script was first written to explain were not the machine's state. The driver was not
 # calling VhfReadReportSubmit, so every report died in a local buffer while the IOCTL, the enumeration and the
@@ -21,24 +21,42 @@ function Say($m) {
 
 function Save { [System.IO.File]::WriteAllLines($logPath, $lines, (New-Object System.Text.UTF8Encoding($false))) }
 
+# The report goes out by mail so nobody has to watch for it, but nothing about the mail is hardcoded: the
+# addresses, the SMTP endpoint and the location of the credential file all come from the environment, so this
+# file carries no personal data and still works on the machine that wants it.
+#
+#   DSH_VHF_MAIL_TO      recipient. Unset means "do not send" and the run simply writes its log.
+#   DSH_VHF_MAIL_FROM    sender. Defaults to DSH_VHF_MAIL_TO.
+#   DSH_VHF_MAIL_SECRET  file holding the SMTP auth code as one line. Required to send.
+#   DSH_VHF_SMTP_HOST    defaults to smtp.qq.com
+#   DSH_VHF_SMTP_PORT    defaults to 587. STARTTLS: 465 is implicit TLS, which SmtpClient cannot do — it
+#                        treats EnableSsl as STARTTLS, so 465 fails with a generic send error.
 function Send-Report($subject, $body) {
+  $to = $env:DSH_VHF_MAIL_TO
+  $secretFile = $env:DSH_VHF_MAIL_SECRET
+  if (-not $to -or -not $secretFile) {
+    Say '  (DSH_VHF_MAIL_TO / DSH_VHF_MAIL_SECRET not set, email skipped)'
+    return
+  }
+  if (-not (Test-Path $secretFile)) { Say "  (no credential file at $secretFile, email skipped)"; return }
+
+  $from = if ($env:DSH_VHF_MAIL_FROM) { $env:DSH_VHF_MAIL_FROM } else { $to }
+  $smtpHost = if ($env:DSH_VHF_SMTP_HOST) { $env:DSH_VHF_SMTP_HOST } else { 'smtp.qq.com' }
+  $smtpPort = if ($env:DSH_VHF_SMTP_PORT) { [int]$env:DSH_VHF_SMTP_PORT } else { 587 }
+
   try {
-    $secretFile = 'C:\Users\Admin\Documents\GitHub\dsh-mail-notify\secret.txt'
-    if (-not (Test-Path $secretFile)) { Say "  (no secret file, email skipped)"; return }
     $auth = (Get-Content $secretFile -Raw).Trim()
 
     $mail = New-Object System.Net.Mail.MailMessage
-    $mail.From = New-Object System.Net.Mail.MailAddress 'moodlee@qq.com'
-    $mail.To.Add('moodlee@qq.com')
+    $mail.From = New-Object System.Net.Mail.MailAddress $from
+    $mail.To.Add($to)
     $mail.Subject = $subject
     $mail.Body = $body
     $mail.BodyEncoding = [System.Text.Encoding]::UTF8
 
-    # Port 587 with STARTTLS. Port 465 is implicit TLS, which SmtpClient does not implement: EnableSsl means
-    # STARTTLS to it, so 465 fails with a generic send error and no explanation.
-    $client = New-Object System.Net.Mail.SmtpClient 'smtp.qq.com', 587
+    $client = New-Object System.Net.Mail.SmtpClient $smtpHost, $smtpPort
     $client.EnableSsl = $true
-    $client.Credentials = New-Object System.Net.NetworkCredential 'moodlee@qq.com', $auth
+    $client.Credentials = New-Object System.Net.NetworkCredential $from, $auth
     $client.Timeout = 60000
     $client.Send($mail)
     $client.Dispose()

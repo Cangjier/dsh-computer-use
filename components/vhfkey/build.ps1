@@ -1,4 +1,4 @@
-﻿# Build the virtual HID keyboard: the kernel driver and its user-mode client.
+﻿﻿# Build the virtual HID keyboard: the kernel driver and its user-mode client.
 #
 # Sources of the toolchain, each from where it actually lives rather than from a Visual Studio install:
 #   compiler and linker   C:\BuildTools (VS Build Tools, installed separately)

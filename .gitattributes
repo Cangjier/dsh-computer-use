@@ -1,0 +1,23 @@
+# Line endings, explicit rather than left to core.autocrlf.
+#
+# This repository was authored on Windows with autocrlf=true, where every checkout rewrote every file and the
+# diff for a one-line change became the whole file — worst of all in the Chinese documents, which are the
+# bulk of the prose here. Storing LF and checking out LF makes the diff describe the change again.
+* text=auto eol=lf
+
+# The one deliberate exception: a driver INF is read by Windows setup, not by a text tool, and INF files are
+# authored CRLF on Windows. Stored as LF like everything else, but checked out CRLF so the file Windows reads
+# is the shape Windows expects.
+*.inf  text eol=crlf
+
+# Build products and images, should they ever be force-added. They are gitignored; this is the second line of
+# defence, so a binary can never be text-mangled by a checkout.
+*.sys  binary
+*.cat  binary
+*.exe  binary
+*.dll  binary
+*.pdb  binary
+*.obj  binary
+*.ilk  binary
+*.png  binary
+*.jpg  binary
