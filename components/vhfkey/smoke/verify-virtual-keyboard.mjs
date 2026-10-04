@@ -21,6 +21,15 @@
  * A single explicit `keyboard verdict:` line is printed for callers to read, so no caller has to pattern-match
  * a quoted string again.
  *
+ * A THIRD false negative, measured 2026-10-04, is not a bug in this script and cannot be fixed by it: an
+ * active input method editor. With a Chinese IME on, this run typed `a b c` and the document received `啊吧从`
+ * — the IME transliterated the ASCII keys — while the spaces were swallowed outright. The verdict came back
+ * DIFFERENT from a keyboard that was working perfectly. Two things in that run say so: the stage that types a
+ * single space still matched, and the IME's output arrived with the right number of characters in the right
+ * order. Do not read `DIFFERENT` here as a dead keyboard; ask
+ * `computer_env {action:"verify_pointer"}` instead, which tests the device without an IME in the way. Switch
+ * the IME off (or use an ASCII-only layout) before trusting a `DIFFERENT` verdict from this script.
+ *
  * Selecting and copying is done with the virtual keyboard itself, which exercises the modifier chords too.
  * Ctrl+A leaves the whole document selected and the next keystroke would replace it, so END collapses the
  * selection back to the end before anything else is typed.

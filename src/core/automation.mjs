@@ -127,12 +127,28 @@ function keyboardOrder(requested) {
  * @returns {Promise<object>} `{ ok, action, text|key, exitCode }`.
  * @throws {AutomationError} when the client is missing or the device refuses the input.
  */
+/**
+ * The error a device transport raises when its client binary is missing.
+ *
+ * Shared by both devices because the cause and the repair are identical, and because this message must not
+ * read as "the driver is broken" — the driver is very often fine. The client is a build product that
+ * .gitignore excludes, so any working-tree cleanup deletes it while the installed driver stays in the input
+ * stack, running. The cheap repair is therefore named first and the expensive one second: only one of them
+ * needs a WDK and a reboot, and recommending the wrong one costs both for a file a single compile restores.
+ */
+function missingClientError() {
+  return new AutomationError(
+    `虚拟 HID 客户端不存在：${VIRTUAL_HID_CLIENT}。` +
+      '它是构建产物（被 .gitignore 排除，不在版本库里），而驱动本身很可能仍已安装并在运行：' +
+      '若 sc query vhfhid 报 RUNNING，只需重建客户端 —— ' +
+      'powershell -File components/vhfkey/build-client.ps1（不需要 WDK，不需要重装驱动，不需要重启）。' +
+      'computer_env {action:"transports"} 会按实际状态给出该走哪一条。',
+  )
+}
+
 export async function virtualKeyboardInput(action, params = {}, options = {}) {
   if (!existsSync(VIRTUAL_HID_CLIENT)) {
-    throw new AutomationError(
-      `虚拟键盘客户端不存在：${VIRTUAL_HID_CLIENT}。` +
-        '先运行 components/vhfkey/build.ps1 构建，再运行 install-run.ps1 安装驱动。',
-    )
+    throw missingClientError()
   }
 
   let args
@@ -293,10 +309,7 @@ export async function virtualKeyboardAvailable() {
  */
 export async function virtualMouseInput(action, params = {}, options = {}) {
   if (!existsSync(VIRTUAL_HID_CLIENT)) {
-    throw new AutomationError(
-      `虚拟 HID 客户端不存在：${VIRTUAL_HID_CLIENT}。` +
-        '先运行 components/vhfkey/build.ps1 构建，再运行 install-run.ps1 安装驱动。',
-    )
+    throw missingClientError()
   }
 
   const args = []
@@ -380,6 +393,124 @@ export async function virtualMouseAvailable() {
     return { available: true, reason: null }
   } catch (error) {
     return { available: false, reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Is the vhfhid kernel service installed, and is it running?
+ *
+ * The client binary and the driver are separate halves with separate lifetimes, and the plugin used to know
+ * only about the client. That made the failure that stranded this repo invisible: the client — a gitignored
+ * build product — was deleted by a cleanup, so both device transports reported unavailable and the driver,
+ * installed and running and perfectly usable, was indistinguishable from a broken one.
+ *
+ * This answers the other half. It costs a process spawn, so callers ask only when the client is missing:
+ * that is the single state where the answer changes what should be done, and a healthy machine pays nothing.
+ *
+ * @returns {Promise<{installed: boolean, running: boolean, state: string}>} the driver verdict.
+ */
+export async function virtualHidDriverState() {
+  try {
+    const { stdout } = await run('sc.exe', ['query', 'vhfhid'], {
+      encoding: 'buffer',
+      timeout: 15_000,
+      windowsHide: true,
+    })
+    return classifyDriverQuery(stdout.toString('utf8'), 0)
+  } catch (error) {
+    // `sc query` writes its complaint to stderr and exits 1060 when the service does not exist, so the
+    // failing path is the one carrying the answer for a machine that never had the driver installed.
+    const stdout = (error?.stdout ?? Buffer.alloc(0)).toString('utf8')
+    const stderr = (error?.stderr ?? Buffer.alloc(0)).toString('utf8')
+    const code = typeof error?.code === 'number' ? error.code : null
+    return classifyDriverQuery(`${stdout}\n${stderr}`, code)
+  }
+}
+
+/**
+ * Read `sc query vhfhid` output into a driver verdict.
+ *
+ * Pure, so the parsing can be tested against real captured output. It earns that: this branch decides which
+ * repair a caller is told to run, and the two repairs differ by a WDK download and a machine restart.
+ *
+ * @param {string} text - combined stdout and stderr of `sc query vhfhid`.
+ * @param {number|string|null} [exitCode] - its exit code, when one was observed.
+ * @returns {{installed: boolean, running: boolean, state: string}} the verdict.
+ */
+export function classifyDriverQuery(text, exitCode = null) {
+  const body = typeof text === 'string' ? text : ''
+  const match = /STATE\s*:\s*\d+\s+([A-Z_]+)/i.exec(body)
+  if (match) {
+    const state = match[1].toUpperCase()
+    return { installed: true, running: state === 'RUNNING', state }
+  }
+  // 1060 is ERROR_SERVICE_DOES_NOT_EXIST, the honest answer for a machine that never had the driver.
+  if (exitCode === 1060 || /\b1060\b/.test(body)) {
+    return { installed: false, running: false, state: 'absent' }
+  }
+  return { installed: false, running: false, state: 'unknown' }
+}
+
+/**
+ * Which repair a caller with no client binary should be told to run.
+ *
+ * The two repairs are not interchangeable and the difference is a reboot:
+ *
+ *   the client alone   a 54 KB console program compiled against the Windows SDK. Rebuilding it needs no WDK,
+ *                      no driver reinstall and no reboot — the installed driver is already in the input stack
+ *                      and its device interface does not change when the client does.
+ *
+ *   the driver too     a kernel driver that must be built against the WDK, packaged, signed, installed and
+ *                      then loaded at boot. This one genuinely needs the reboot.
+ *
+ * Recommending the second when only the first is missing costs a WDK download, a signed-driver install and a
+ * restart to recover a file one compile would have restored — which is exactly what happened here. Hence a
+ * pure function with tests, rather than a sentence hard-coded at the point of failure.
+ *
+ * @param {{installed: boolean, running: boolean, state: string}} driver - from {@link virtualHidDriverState}.
+ * @returns {{scope: string, summary: string, steps: string[]}} the repair to recommend.
+ */
+export function virtualHidRemedy(driver) {
+  const componentDir = 'components/vhfkey'
+  const verify = 'computer_env {action:"verify_pointer"}   # 唯一能证明设备真的产生了输入的一步'
+  const state = driver?.state ?? 'unknown'
+
+  if (driver?.installed === true && driver?.running === true) {
+    return {
+      scope: 'client',
+      summary:
+        '驱动已安装并在运行（sc query vhfhid = RUNNING），缺的只有客户端：它是构建产物，不在版本库里，' +
+        '一次工作区清理就会删掉它。重建客户端不需要 WDK，不需要重装驱动，也不需要重启。',
+      steps: [
+        `powershell -File ${componentDir}/build-client.ps1   # 只重建客户端；不需要 WDK，不需要重启`,
+        verify,
+      ],
+    }
+  }
+
+  if (driver?.installed === false && state === 'absent') {
+    return {
+      scope: 'driver+client',
+      summary: '虚拟 HID 驱动从未安装，客户端也不存在：两者都要装，而且装完驱动必须重启。',
+      steps: [
+        `powershell -File ${componentDir}/build.ps1   # 构建驱动与客户端，需要 WDK（vendor/wdk/dl/wdk.nupkg）`,
+        `powershell -File ${componentDir}/clean-install.ps1   # 先删驱动包再装，否则旧设备节点删不掉`,
+        '重启：已安装的驱动要重启后才进入输入栈',
+        verify,
+      ],
+    }
+  }
+
+  return {
+    scope: 'driver',
+    summary: `驱动服务已注册但当前不可用（state=${state}）：先让驱动跑起来，客户端是第二步。`,
+    steps: [
+      'sc query vhfhid   # 确认状态；STOPPED 时先试 sc start vhfhid',
+      `powershell -File ${componentDir}/clean-install.ps1   # 仍起不来就重装驱动包，需要 WDK`,
+      '重启：已安装的驱动要重启后才进入输入栈',
+      `powershell -File ${componentDir}/build-client.ps1   # 驱动起来后补客户端，这一步不需要 WDK`,
+      verify,
+    ],
   }
 }
 

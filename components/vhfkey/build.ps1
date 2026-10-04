@@ -1,4 +1,4 @@
-﻿﻿# Build the virtual HID keyboard: the kernel driver and its user-mode client.
+﻿# Build the virtual HID keyboard: the kernel driver and its user-mode client.
 #
 # Sources of the toolchain, each from where it actually lives rather than from a Visual Studio install:
 #   compiler and linker   C:\BuildTools (VS Build Tools, installed separately)
@@ -10,7 +10,15 @@
 
 param(
   [switch]$Force,
-  [switch]$DriverOnly
+  [switch]$DriverOnly,
+  # Rebuild only the user-mode client: no WDK, no driver compile, no reboot.
+  #
+  # This is the recovery path for the state this machine was actually found in, and for the reason the first
+  # repair attempt did not work: the driver was installed and running, while out\vhfctl.exe -- a gitignored
+  # build product -- had been deleted along with the untracked vendor\wdk tree. The plugin then reported the
+  # device transports as unavailable and fell back to SendInput, so the driver looked broken when it was
+  # merely unreachable. Nothing in that repair needs the driver rebuilt.
+  [switch]$ClientOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +33,20 @@ $driver = Join-Path $component 'driver'
 New-Item -ItemType Directory -Force -Path $output, $build | Out-Null
 
 function Step($text) { Write-Output ''; Write-Output "=== $text ===" }
+
+if ($ClientOnly -and $DriverOnly) {
+  throw '-ClientOnly and -DriverOnly contradict each other: each skips what the other builds.'
+}
+
+# A client-only build shares nothing with the driver build, so it is rerouted rather than branched around.
+# build-client.ps1 resolves the compiler and the Windows SDK itself and touches no WDK path at all. Rerouting
+# here -- before a single WDK path is resolved, let alone required -- is what makes this switch work on the
+# machine that needs it, whose vendor\wdk tree is gone. A branch placed around the driver steps instead would
+# still have failed at step 1, which is the failure this switch exists to remove.
+if ($ClientOnly) {
+  & (Join-Path $PSScriptRoot 'build-client.ps1')
+  exit $LASTEXITCODE
+}
 
 # ---------------------------------------------------------------------------------------------
 Step '1. toolchain'
@@ -47,7 +69,16 @@ $wdkMark = Join-Path $tools 'extracted.ok'
 if ($Force -or -not (Test-Path $wdkMark)) {
   New-Item -ItemType Directory -Force -Path $tools | Out-Null
   $nupkg = Join-Path $root 'vendor\wdk\dl\wdk.nupkg'
-  if (-not (Test-Path $nupkg)) { throw "missing WDK package: $nupkg" }
+  if (-not (Test-Path $nupkg)) {
+    # The WDK is needed for the driver and for nothing else. When the driver is already installed and running,
+    # the client alone is what is missing, and saying only "missing WDK package" sends the reader off to fetch
+    # a few hundred megabytes for a build that must not happen. Name the smaller repair instead.
+    throw ("missing WDK package: $nupkg" +
+      "`n  It is needed only to build the driver. If the driver is already installed and running" +
+      "`n  (sc query vhfhid reports RUNNING), the client alone is missing, and that needs no WDK and" +
+      "`n  no reboot:" +
+      "`n      powershell -File components/vhfkey/build.ps1 -ClientOnly")
+  }
   Write-Output '  extracting the WDK package ...'
   $tempZip = Join-Path $tools 'wdk.zip'
   Copy-Item $nupkg $tempZip -Force
@@ -459,47 +490,15 @@ Step '4. build the user-mode client'
 # ---------------------------------------------------------------------------------------------
 
 if (-not $DriverOnly) {
-  $clientSrc = Join-Path $component 'client'
-  $clientObj = Join-Path $build 'client'
-  New-Item -ItemType Directory -Force -Path $clientObj | Out-Null
-
-  # /utf-8 for the same reason as the driver: the client includes vhfhid.h, whose comments are in
-  # Chinese, so without it the same C4819 warning appears on every build.
-  $clientArgs = @(
-    '/nologo', '/c', '/W3', '/WX-', '/Zi', '/MD', '/utf-8',
-    "/I$($sdkInclude)\um", "/I$($sdkInclude)\shared", "/I$($sdkInclude)\ucrt",
-    "/I$clientSrc", "/I$driverSrc",
-    "/I$vcInclude",
-    "/Fo$clientObj\\",
-    "/Fd$clientObj\vhfctl.pdb",
-    (Join-Path $clientSrc 'vhfctl.cpp')
-  )
-  Write-Output '  compiling vhfctl.cpp ...'
-  & $cl @clientArgs 2>&1 | ForEach-Object { "    $_" }
+  # Built by build-client.ps1, which is also exactly what -ClientOnly runs. One implementation, so the two
+  # entry points cannot drift apart -- and so the client is never built by code that has already resolved a
+  # WDK path. The script prints its own toolchain, compile, link and self-check output.
+  & (Join-Path $PSScriptRoot 'build-client.ps1')
   if ($LASTEXITCODE -ne 0) {
-    Write-Output '  client compilation failed'
-    exit 1
+    Write-Output ''
+    Write-Output '  the client build failed; see its output above'
+    exit $LASTEXITCODE
   }
-
-  $exe = Join-Path $output 'vhfctl.exe'
-  $clientLinkArgs = @(
-    '/nologo', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64',
-    "/LIBPATH:$(Join-Path $sdkLib 'um\x64')",
-    "/LIBPATH:$(Join-Path $sdkLib 'ucrt\x64')",
-    "/LIBPATH:$msvcLib",
-    "/OUT:$exe",
-    '/DEBUG',
-    (Join-Path $clientObj 'vhfctl.obj'),
-    'setupapi.lib', 'kernel32.lib', 'user32.lib', 'advapi32.lib',
-    'ucrt.lib', 'vcruntime.lib', 'msvcrt.lib'
-  )
-  Write-Output '  linking client ...'
-  & $link @clientLinkArgs 2>&1 | ForEach-Object { "    $_" }
-  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) {
-    Write-Output '  client link failed'
-    exit 1
-  }
-  Write-Output "  ✅ $exe  $([math]::Round((Get-Item $exe).Length/1KB,1)) KB"
 }
 
 # ---------------------------------------------------------------------------------------------

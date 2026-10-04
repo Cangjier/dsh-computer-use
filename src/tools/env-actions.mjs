@@ -17,6 +17,8 @@ import {
   VIRTUAL_HID_CLIENT,
   desktop,
   verifyVirtualHidInput,
+  virtualHidDriverState,
+  virtualHidRemedy,
   virtualKeyboardAvailable,
   virtualMouseAvailable,
 } from '../core/index.mjs'
@@ -53,8 +55,20 @@ export function createEnvActions(config, logger) {
       const problems = []
       if (!existsSync(DESKTOP_SCRIPT)) problems.push(`找不到桌面脚本：${DESKTOP_SCRIPT}`)
       if (!existsSync(OCR_SCRIPT)) problems.push(`找不到 OCR 脚本：${OCR_SCRIPT}`)
-      if (!existsSync(VIRTUAL_HID_CLIENT)) {
+
+      // A missing client and a missing driver are different faults needing different repairs, and reporting
+      // only the first is what made a running driver look broken: the client is a build product deleted by any
+      // working-tree cleanup, while the driver is installed software that survives it. So when the client is
+      // gone, ask whether the driver is up and let the answer choose the repair. Asked only in that state --
+      // it costs a process spawn, and nothing else changes what the caller should do.
+      const clientPresent = existsSync(VIRTUAL_HID_CLIENT)
+      let driver = null
+      let repair = null
+      if (!clientPresent) {
+        driver = await virtualHidDriverState()
+        repair = virtualHidRemedy(driver)
         problems.push('虚拟 HID 客户端不存在：设备输入通道不可用，输入会回退到 SendInput。')
+        problems.push(`修法（${repair.scope}）：${repair.summary}`)
       }
 
       let screen = null
@@ -94,9 +108,13 @@ export function createEnvActions(config, logger) {
           virtualKeyboard: { available: virtualKeyboard.available, reason: virtualKeyboard.reason },
           virtualMouse: { available: virtualMouse.available, reason: virtualMouse.reason },
           sendInput: { available: true, reason: null },
+          // null when it was not asked: with the client present, the client's own probe already answers.
+          driver,
           note: '可用性只代表设备能被打开、驱动有应答；输入是否真的到达，只有 click 的落点校验和 computer_env {action:"verify_pointer"} 能回答。',
         },
         paths: paths(),
+        // The repair that matches this machine, as steps a caller can run, or null when nothing is missing.
+        repair,
         ocr: { language: config.ocr.language, scale: config.ocr.scale, timeoutMs: config.ocr.timeoutMs },
         screenshotDir: config.screenshotDir,
         scriptTimeoutMs: config.scriptTimeoutMs,
@@ -118,12 +136,24 @@ export function createEnvActions(config, logger) {
       ])
 
       const componentDir = 'components/vhfkey'
-      const buildSteps = [
-        `powershell -File ${componentDir}/build.ps1   # 构建客户端与驱动（需要 WDK）`,
-        `powershell -File ${componentDir}/clean-install.ps1   # 先删驱动包再装，否则旧设备节点删不掉`,
-        '重启：已安装的驱动要重启后才进入输入栈',
-        'computer_env {action:"verify_pointer"}   # 唯一能证明设备真的产生了输入的一步',
-      ]
+      const clientPresent = existsSync(VIRTUAL_HID_CLIENT)
+
+      // The install instructions are the substance of this action, so they are computed from the machine's
+      // actual state rather than fixed. With the driver already installed and running, the old fixed list told
+      // a caller to rebuild it, reinstall it and reboot — three unnecessary and disruptive steps to restore a
+      // client that one compile produces. That is what the first repair attempt here actually did.
+      //
+      // The driver is queried only when something is wrong: either the client is missing, or it is present and
+      // a device failed to open. A healthy machine pays no extra process spawn.
+      const somethingWrong = !clientPresent || !virtualMouse.available || !virtualKeyboard.available
+      let driver = null
+      let repair = null
+      let install = []
+      if (somethingWrong) {
+        driver = await virtualHidDriverState()
+        repair = virtualHidRemedy(driver)
+        install = repair.steps
+      }
 
       return {
         preference: config.input.preference ?? TRANSPORT_PREFERENCE,
@@ -135,7 +165,7 @@ export function createEnvActions(config, logger) {
             what: '自研 VHF 虚拟 HID 鼠标；绝对定位，实测误差不超过 1 像素，左右键与滚轮可用。',
             available: virtualMouse.available,
             reason: virtualMouse.reason,
-            install: buildSteps,
+            install,
           },
           {
             id: 'virtualkbd',
@@ -143,7 +173,7 @@ export function createEnvActions(config, logger) {
             what: '自研 VHF 虚拟 HID 键盘；作为真实设备进入输入栈。注意 type 只支持 ASCII，中文会明确失败并回退。',
             available: virtualKeyboard.available,
             reason: virtualKeyboard.reason,
-            install: buildSteps,
+            install,
           },
           {
             id: 'sendinput',
@@ -154,7 +184,11 @@ export function createEnvActions(config, logger) {
             install: [],
           },
         ],
-        clientPresent: existsSync(VIRTUAL_HID_CLIENT),
+        clientPresent,
+        // null when nothing is wrong, and when the client is present the probe itself is the evidence.
+        driver,
+        // The state-matched repair, as runnable steps: what "install" above is derived from.
+        repair,
         componentDir,
         note: '可用性不等于能工作：报告来自打开设备与驱动应答。要证明输入真的到达，用 verify_pointer。',
       }
@@ -166,9 +200,15 @@ export function createEnvActions(config, logger) {
      */
     async verify_pointer() {
       if (!existsSync(VIRTUAL_HID_CLIENT)) {
+        // Nothing can be submitted without the client, so the canary cannot run — but the driver behind it may
+        // well be up, and the repair that follows from that is a single compile rather than a driver install
+        // and a reboot. Ask before prescribing.
+        const driver = await virtualHidDriverState()
+        const repair = virtualHidRemedy(driver)
         throw new ComputerUseError(
-          `computer_env verify_pointer: 虚拟 HID 客户端不存在（${VIRTUAL_HID_CLIENT}）。` +
-            '先运行 components/vhfkey/build.ps1，再运行 clean-install.ps1，重启后再验证。',
+          `computer_env verify_pointer: 虚拟 HID 客户端不存在（${VIRTUAL_HID_CLIENT}），没有东西可以提交报告。` +
+            `修法（${repair.scope}）：${repair.summary} ` +
+            `下一步：${repair.steps[0]}`,
         )
       }
       const verdict = await verifyVirtualHidInput()

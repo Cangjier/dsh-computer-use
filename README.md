@@ -52,7 +52,7 @@ DSH 决定做什么、点哪里、做没做对  →  computer_* 工具确定性�
 
 | 通道 | 是什么 | 什么时候能用 |
 | --- | --- | --- |
-| `virtualmouse` / `virtualkbd` | 本插件自带驱动创建的**真实 HID 设备** | 需要本地构建客户端 + 安装驱动 + **重启**；绝对定位实测误差 ≤1px |
+| `virtualmouse` / `virtualkbd` | 本插件自带驱动创建的**真实 HID 设备** | 需要本地构建客户端 + 安装驱动 + **重启**；绝对定位实测误差 ≤1px。驱动已装好、只是客户端不见了时，重建客户端即可：**不需要 WDK，不需要重装驱动，不需要重启** —— 见下方「客户端是构建产物」 |
 | `sendinput` | Win32 SendInput | 永远可用，无需安装；也是被加固的目标可能忽略的那一条 |
 
 顺序是 `virtualmouse → sendinput`（指针）与 `virtualkbd → sendinput`（键盘），可用 `transport` 强制指定（诊断用）。
@@ -62,6 +62,29 @@ DSH 决定做什么、点哪里、做没做对  →  computer_* 工具确定性�
 **中文只有 `sendinput` 打得出去**：虚拟 HID 客户端的 `type` 是 ASCII 键表，遇到无法映射的字符会明确失败，于是自动回退到 SendInput。返回里的 `transport` 字段说明这一轮真正跑的是哪条。
 
 可用性 ≢ 能工作：`computer_env {action:"probe"}` 报的「可用」只代表设备能打开、驱动有应答。要证明输入真的到达，用 `computer_env {action:"verify_pointer"}` —— 它会移动真实指针约屏宽 6% 再复位，并把结论缓存到进程结束（负面结论会顺带把虚拟键盘从自动顺序里去掉）。
+
+### 客户端是构建产物，驱动不是 —— 两者会分开丢失
+
+这条通道是**两半，寿命完全不同**：
+
+| | 在哪 | 谁删得掉 |
+| --- | --- | --- |
+| 驱动 `vhfhid.sys` | 驱动仓库（DriverStore）+ `System32\drivers`，随开机进入输入栈 | 只有卸载驱动才会动它 |
+| 客户端 `out\vhfctl.exe` | `components/vhfkey/out`，被 `.gitignore` 排除 | **任何**工作区清理（`git clean -xdf`、重新克隆）都会删掉 |
+
+于是会出现一个很容易误诊的状态：**驱动装好并在运行，两个设备通道却都报不可用** —— 因为提交报告的客户端没了。这不是「驱动用不了」，而是「驱动没人调用」。
+
+`computer_env {action:"transports"}` 现在会区分这两种情况：客户端不在时它去问驱动（`sc query vhfhid`），再按实际状态给出对应的修法（返回里的 `driver` 与 `repair`）。
+
+```powershell
+# 驱动仍在运行（sc query vhfhid 报 RUNNING）——只缺客户端，一条命令搞定
+powershell -File components/vhfkey/build-client.ps1     # 不需要 WDK，不需要重装驱动，不需要重启
+
+# 或者走同一个入口，只是显式声明只建客户端
+powershell -File components/vhfkey/build.ps1 -ClientOnly
+```
+
+`build-client.ps1` 刻意**自己找工具链**（编译器 + Windows SDK），不共用 `build.ps1` 的：客户端只需要 SDK，不需要 WDK，也不需要内核头文件与 KMDF 版本表。共用就意味着「WDK 包也一起被删掉」时连客户端都救不回来 —— 而那正是实际发生过的情形。
 
 ---
 
@@ -96,7 +119,9 @@ computer_locate {action:"read", handle:123456, region:"100,200,600,80"}   # 读�
 - **没有剪贴板、没有 UI Automation、没有无障碍树、没有 PostMessage**。它像人一样操作桌面——这正是它能对付忽略合成输入的程序的原因，也是它读不到控件值的原因。
 - **没有拖拽**：按下/抬起没有暴露，拖拽暂时做不到。
 - **没有例程**：每次调用一步，插件无法撤销一串操作。
-- 组件里 `install.ps1` 与 `iterate.ps1` 仍引用改名前（vhfkey→vhfhid）的二进制名，**当前可用入口是 `install-run.ps1`**；`clean-install.ps1` 负责从干净状态重装。
+- 组件里 `install.ps1` 与 `iterate.ps1` 仍引用改名前（vhfkey→vhfhid）的二进制名，**当前可用入口是 `install-run.ps1`**；`clean-install.ps1` 负责从干净状态重装，`build-client.ps1` 只重建客户端（不需要 WDK，不需要重启）。
+- **客户端是构建产物，会被工作区清理删掉，驱动不会**。删掉后两个设备通道都报不可用，但驱动其实还在跑 —— 修法是 `build-client.ps1`，不是重装驱动加重启。见「客户端是构建产物，驱动不是」。
+- **虚拟键盘的端到端自检会被输入法干扰**：`smoke/verify-virtual-keyboard.mjs` 把 ASCII 打进记事本读回，而系统若开着拼音等输入法，`a b c` 会以 `啊吧从` 落进文档、空格被吃掉，脚本于是报 `DIFFERENT`。此时**键盘是好的**（同一轮里只打一个空格的那一步是 `MATCH`），别把它当成驱动故障 —— 驱动是否真的产生输入，用 `verify_pointer` 判断。
 
 ## 许可
 
@@ -105,7 +130,7 @@ MIT，见 [LICENSE](LICENSE)。
 ## 自检
 
 ```bash
-node --test "tests/*.test.mjs"      # 43 项：工具面不变量、config、纯参数拒绝、OCR 纯函数、坐标与键位、脚本编码
+node --test "tests/*.test.mjs"      # 56 项：工具面不变量、config、纯参数拒绝、OCR 纯函数、坐标与键位、脚本编码、驱动/客户端恢复分流
 node src/bin/surface-report.mjs     # 常驻 schema 字节账与 action 行预算
 ```
 

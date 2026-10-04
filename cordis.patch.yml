@@ -5,13 +5,17 @@
 #   computer-use  Host 插件：注册 `computer_*` 工具。需要 `tools` 服务，
 #                 在挂载了 @deepseek-ai/dsh-tools 的任何 profile 里都安全。
 #
+# `name` 是**模块说明符**，不是展示名：它按「DSH 安装目录 → profile 目录」
+# 两个锚点解析，所以必须写成装进 profile 的那个包名 `dsh-computer-use`。
+# 写成 `computer-use` 两边都找不到这个包，条目只会得到 "failed to import"。
+#
 # 配置分两类：
 #   - 路径类（projectRoot / screenshotDir）留空即自动推导，换机器不用改
 #   - 输入通道优先级留空即用内置顺序（虚拟 HID 键盘 → 虚拟 HID 鼠标 → 驱动 → SendInput）
 
 - insert:
     - id: computer-use
-      name: 'computer-use'
+      name: 'dsh-computer-use'
       config:
         # 插件自身所在仓库即工作基准。null = 自动推导
         projectRoot: null
