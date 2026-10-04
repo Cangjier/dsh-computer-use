@@ -1,0 +1,20 @@
+# Node
+node_modules/
+
+# Scratch space: screenshots and OCR intermediates land here.
+tmp/
+
+# Driver build products. The .sys is reproducible from source, and the intermediates are
+# large: the .pdb alone is 600 KB per build and the .ilk as much again.
+components/vhfkey/out/
+components/vhfkey/build/
+components/vhfkey/driver/*.cat
+components/vhfkey/driver/*.sys
+components/vhfkey/driver/x64/
+components/vhfkey/driver/Release/
+components/vhfkey/device-node.log
+components/vhfkey/install-run.log
+components/vhfkey/monitor.log
+
+# Local agent scratch, never part of the plugin.
+.agents/

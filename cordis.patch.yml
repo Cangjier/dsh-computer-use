@@ -1,0 +1,36 @@
+# dsh-computer-use bundle patch.
+#
+# 它只贡献一行，且不依赖任何特定 composition：
+#
+#   computer-use  Host 插件：注册 `computer_*` 工具。需要 `tools` 服务，
+#                 在挂载了 @deepseek-ai/dsh-tools 的任何 profile 里都安全。
+#
+# 配置分两类：
+#   - 路径类（projectRoot / screenshotDir）留空即自动推导，换机器不用改
+#   - 输入通道优先级留空即用内置顺序（虚拟 HID 键盘 → 虚拟 HID 鼠标 → 驱动 → SendInput）
+
+- insert:
+    - id: computer-use
+      name: 'computer-use'
+      config:
+        # 插件自身所在仓库即工作基准。null = 自动推导
+        projectRoot: null
+        # 截图默认落地目录。null = <projectRoot>/tmp/screens
+        screenshotDir: null
+        # 单个 PowerShell 动作的超时（毫秒）。截图/输入类动作实测都在毫秒级
+        scriptTimeoutMs: 60000
+
+        # 输入通道
+        input:
+          # null = 内置优先级 virtualkbd → virtualmouse → driver → sendinput
+          # 想强制走某条通道时写成数组，例如 ["sendinput"]
+          preference: null
+
+        # 屏幕文字识别（Windows 自带识别器，零安装）
+        ocr:
+          # 识别语言。中文系统用 zh-Hans-CN
+          language: zh-Hans-CN
+          # 放大策略：auto（小图放大到长边约 1000px，最多 3 倍）或具体倍数
+          scale: auto
+          # 单次识别超时（毫秒）。实测全屏约 140-200 ms
+          timeoutMs: 30000

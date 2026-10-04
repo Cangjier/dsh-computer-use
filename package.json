@@ -1,0 +1,36 @@
+{
+  "name": "dsh-computer-use",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DSH 插件：把屏幕、鼠标、键盘与屏幕文字定位当成一等工具。插件只提供确定性动作（看、点、打字、找字），看哪里、点什么、做什么判断全部归 DSH。",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.mjs",
+    "./core": "./src/core/index.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "cordis.patch.yml",
+    "docs",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "win32"
+  ],
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "check": "node --check index.mjs"
+  }
+}

@@ -1,0 +1,192 @@
+/**
+ * Shared helpers for building the model-facing `computer_*` tool definitions.
+ *
+ * Three rules shape everything here:
+ *
+ * 1. **The JSON Schema of every tool enters the model context on every turn.** So the surface is
+ *    grouped by what the caller is doing — looking, pointing, typing, locating — with an `action`
+ *    dispatcher, and no sentence is written twice inside one schema.
+ *
+ * 2. **The prose lives in exactly one place.** `registry.mjs` holds what each action does, when to
+ *    use it, what it requires and what it risks; this module derives the tool description and the
+ *    `action` enum description from it. The long tail — return shapes, pitfalls, examples — is
+ *    fetched on demand through `computer_guide` rather than being resident.
+ *
+ * 3. **A tool is one action on the real desktop, never a routine.** Anything that decides what to
+ *    click, in what order, or whether the result is right belongs to DSH. The one thing this plugin
+ *    does decide is to refuse: an action that cannot find its target fails rather than acting on
+ *    whatever happens to be nearby.
+ *
+ * @module computer-use/tools/shared
+ */
+import { INPUT_TRANSPORTS } from '../core/automation.mjs'
+import { lookupTool } from './registry.mjs'
+
+/** Render any tool result as one pretty-printed JSON text block. */
+export const TEXT_OUTPUT = {
+  schema: { type: 'object', additionalProperties: true },
+  render(_args, value) {
+    return [{ type: 'text', text: typeof value?.text === 'string' ? value.text : JSON.stringify(value, null, 2) }]
+  },
+}
+
+/** Shared `cwd` property: relative paths — screenshots, mostly — resolve against it. */
+export const CWD_PROPERTY = {
+  type: 'string',
+  description:
+    'Working directory that relative paths resolve against. Defaults to the plugin project root, then the process working directory.',
+}
+
+/**
+ * Shared `transport` property.
+ *
+ * The enum is taken from the core rather than spelled out here, so a transport cannot be offered
+ * by a schema that no longer implements it.
+ */
+export const TRANSPORT_PROPERTY = {
+  type: 'string',
+  enum: ['auto', ...INPUT_TRANSPORTS],
+  description:
+    'Which input path to use. "auto" (default) tries them in the configured order — the virtual HID device first, then Win32 SendInput. Force one only to diagnose a specific path: SendInput is always available and needs no driver, but a target that ignores synthetic input will ignore it too.',
+}
+
+/**
+ * Error type for a request this plugin refuses, with a message meant for the model.
+ * Thrown errors surface as tool failures, so they must be actionable.
+ */
+export class ComputerUseError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'ComputerUseError'
+  }
+}
+
+/** Where the full reference for a tool can be read. Kept short: it is repeated per tool. */
+function guideHint(name) {
+  return `Full detail: computer_guide {action:"tool", tool:"${name}"}.`
+}
+
+/**
+ * One decision-grade line for an action, used as the enum description the model reads when
+ * choosing.
+ *
+ * The line is built by priority and bounded, because it is resident on every turn: what the action
+ * does, then the arguments it requires (the thing a first call gets wrong), then the risk it
+ * carries when that is short enough to be worth the space, then when to reach for it. Everything
+ * that does not fit is one `computer_guide {action:"action"}` call away.
+ *
+ * @param {string} action - the action name.
+ * @param {object} entry - its registry entry.
+ * @returns {string} one line of prose.
+ */
+export function describeAction(action, entry) {
+  const BUDGET = 215
+  let line = `${action} — ${entry.summary}`
+  if (Array.isArray(entry.required) && entry.required.length > 0) line += ` Requires: ${entry.required.join(', ')}.`
+
+  const optional = [
+    entry.risk && entry.risk.length <= 100 ? ` Risk: ${entry.risk}` : null,
+    entry.use ? ` Use: ${entry.use}` : null,
+  ]
+  for (const clause of optional) {
+    if (clause !== null && line.length + clause.length <= BUDGET) line += clause
+  }
+  return line
+}
+
+/**
+ * Build a tool's description from its registry entry.
+ *
+ * @param {string} name - tool name.
+ * @param {object} entry - its registry entry.
+ * @param {string[]} actions - the declared action list, in dispatch order.
+ * @returns {string} the model-facing description.
+ */
+export function describeTool(name, entry, actions) {
+  return [
+    entry.purpose,
+    `Actions: ${actions.join(', ')}.`,
+    `Needs: ${entry.needs.join(' ')}`,
+    `Next: ${entry.next.join(' ')}`,
+    guideHint(name),
+  ].join('\n')
+}
+
+/**
+ * Build one family tool.
+ *
+ * The definition is derived from `registry.mjs` rather than described beside it, and the registry
+ * is checked against the declarations here: a tool or action that exists in one and not the other
+ * is a bug that would otherwise surface as a silently under-documented schema, so it fails loudly
+ * at load time instead.
+ *
+ * @param {object} spec - family definition.
+ * @param {string} spec.name - tool name, for example `computer_mouse`.
+ * @param {string[]} spec.actions - every legal `action` value, in dispatch order.
+ * @param {object} spec.extraProperties - additional JSON Schema properties.
+ * @param {Record<string, (args: object, context: object) => Promise<object>>} spec.handlers - one
+ *   implementation per action.
+ * @param {() => object} [spec.locate] - resolves optional host services per call.
+ * @returns {object} a raw tool definition suitable for `ctx.tools.register`.
+ */
+export function defineFamilyTool(spec) {
+  const actions = [...spec.actions]
+  const entry = lookupTool(spec.name)
+  if (entry === undefined) {
+    throw new Error(`computer-use: no registry entry for tool ${spec.name}; add it to src/tools/registry.mjs`)
+  }
+
+  const documented = Object.keys(entry.actions)
+  for (const action of actions) {
+    if (entry.actions[action] === undefined) {
+      throw new Error(`computer-use: ${spec.name}.${action} is not documented in src/tools/registry.mjs`)
+    }
+    if (typeof spec.handlers[action] !== 'function') {
+      throw new Error(`computer-use: ${spec.name}.${action} is declared but has no handler`)
+    }
+  }
+  for (const action of documented) {
+    if (!actions.includes(action)) {
+      throw new Error(`computer-use: ${spec.name}.${action} is documented in the registry but not declared here`)
+    }
+  }
+
+  const actionsHelp = actions.map((action) => describeAction(action, entry.actions[action])).join('\n')
+
+  return {
+    name: spec.name,
+    description: describeTool(spec.name, entry, actions),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: actions,
+          description: actionsHelp,
+        },
+        ...spec.extraProperties,
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, context) {
+      // Dispatch goes through the declared list, not through the handler table: a handler that
+      // belongs to a sibling tool must be unreachable from this one, or a split surface would be
+      // cosmetic.
+      const handler = actions.includes(args?.action) ? spec.handlers[args.action] : undefined
+      if (handler === undefined) {
+        throw new ComputerUseError(
+          `${spec.name}: unknown action ${JSON.stringify(args?.action)}; expected one of ${actions.join(', ')}`,
+        )
+      }
+      const located = typeof spec.locate === 'function' ? spec.locate() : {}
+      const safeContext = {
+        cwd: typeof context?.cwd === 'string' && context.cwd !== '' ? context.cwd : process.cwd(),
+        ...located,
+        ...context,
+      }
+      return handler(args ?? {}, safeContext)
+    },
+  }
+}

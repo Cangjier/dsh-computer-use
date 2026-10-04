@@ -1,0 +1,64 @@
+/**
+ * `computer_mouse` — moving the real pointer and pressing its buttons.
+ *
+ * The guard rails are the point of this tool: the pointer is moved first and its arrival is
+ * confirmed, and a click aimed at a window is withheld unless that window is in front and owns the
+ * point. A click always "succeeds"; only the guard decides whether it succeeded *there*.
+ *
+ * @module computer-use/tools/mouse
+ */
+import { CWD_PROPERTY, TRANSPORT_PROPERTY, defineFamilyTool } from './shared.mjs'
+
+export const MOUSE_TOOL_NAME = 'computer_mouse'
+
+/** Every action this family exposes, in dispatch order. */
+export const MOUSE_ACTIONS = ['move', 'click', 'click_client', 'scroll']
+
+/** Which buttons a click can name. */
+const BUTTONS = ['left', 'right', 'middle']
+
+export function createMouseTool(actions) {
+  return defineFamilyTool({
+    name: MOUSE_TOOL_NAME,
+    actions: MOUSE_ACTIONS,
+    extraProperties: {
+      x: { type: 'number', description: 'move / click: screen x in pixels.' },
+      y: { type: 'number', description: 'move / click: screen y in pixels.' },
+      handle: {
+        type: 'string',
+        description:
+          'click / click_client: the window this click is meant for. With it the window is raised and verified first, and the click is withheld when it is not in front or does not own the point.',
+      },
+      client: {
+        type: 'object',
+        additionalProperties: true,
+        description: 'click_client: the position in the window\'s client coordinates, as {x,y}. Not a screen coordinate.',
+      },
+      offset: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          'click_client: content offset override, as {x,y}. Defaults to the value measured on this machine for a browser; computer_window {action:"calibrate"} measures it per window.',
+      },
+      button: { type: 'string', enum: BUTTONS, description: 'click / click_client: which button. Default "left".' },
+      count: { type: 'number', description: 'click / click_client: how many clicks. Default 1.' },
+      double: {
+        type: 'boolean',
+        description:
+          'click / click_client: send a real double-click rather than two separate clicks, which a target may not pair up.',
+      },
+      notches: {
+        type: 'number',
+        description: 'scroll: how many notches; positive scrolls away from the user. Required.',
+      },
+      at: {
+        type: 'object',
+        additionalProperties: true,
+        description: 'scroll: move the pointer here first, as {x,y}, so the scroll lands in the window you mean.',
+      },
+      transport: TRANSPORT_PROPERTY,
+      cwd: CWD_PROPERTY,
+    },
+    handlers: actions,
+  })
+}
