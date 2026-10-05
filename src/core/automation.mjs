@@ -28,6 +28,9 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { readPngFile, writePngFile } from './png.mjs'
+import { annotateMatches, matchTemplate } from './match.mjs'
+import { overlappingText } from './vision.mjs'
 import { OcrError, normaliseText, recogniseImage, recogniseViaWinRT } from './ocr.mjs'
 
 const run = promisify(execFile)
@@ -69,20 +72,32 @@ export const INPUT_TRANSPORTS = ['sendinput', 'virtualkbd', 'virtualmouse']
 /**
  * Which transport to use for each kind of input, in order of preference, and why.
  *
- *   mouse     virtualmouse first. It is a real HID device, so nothing above the HID layer can treat its input
- *             as synthetic, and its absolute positioning was measured at a pixel or better. SendInput
- *             follows, so a machine without the virtual device still works rather than not at all.
+ *   sendinput  first, for both devices. It is part of Windows: it needs no installation, no build, no
+ *              administrator and no reboot, so it is the path that is simply there. It is also the only path
+ *              that carries non-ASCII text.
  *
- *   keyboard  virtualkbd first, for the same reason. SendInput second, because it is dependable, needs no
- *             installation, and is the only one of the two that can type Chinese.
+ *   the device last. The virtual HID device is a genuinely better transport — it is a real device, so nothing
+ *              above the HID layer can treat its input as synthetic, and its absolute positioning measures to
+ *              within a pixel — but it is the expensive one to reach: a client that has to be compiled on this
+ *              machine (and deleted by any working-tree cleanup, because it is a build product), a kernel
+ *              driver that has to be installed, test signing that has to stay on, and a reboot. That cost is
+ *              paid when the target actually demands it, not on every call.
  *
- * The honest history is worth keeping: an earlier conclusion that SendInput could not activate a browser
- * button was wrong, and the real fault was coordinate arithmetic. The transports are chosen for what they
- * are, not as a fix for a bug that was never theirs.
+ * So the device is the last resort in the automatic order rather than the first choice, and reaching it
+ * deliberately means naming it: `transport: "virtualmouse"` or `"virtualkbd"`. A caller that knows the target
+ * ignores synthetic input should name it; a caller that does not should let SendInput try first, because when
+ * SendInput works the device would have cost an installation to do the same thing.
+ *
+ * The fall-through still runs both ways: if SendInput throws, the device is tried next, so "last" means last,
+ * not "disabled".
+ *
+ * The honest history is worth keeping, because it is why the order was once the other way round: an earlier
+ * conclusion that SendInput could not activate a browser button was wrong, and the real fault was coordinate
+ * arithmetic. The transports are chosen for what they cost, not as a fix for a bug that was never theirs.
  */
 export const TRANSPORT_PREFERENCE = {
-  mouse: ['virtualmouse', 'sendinput'],
-  keyboard: ['virtualkbd', 'sendinput'],
+  mouse: ['sendinput', 'virtualmouse'],
+  keyboard: ['sendinput', 'virtualkbd'],
 }
 
 /**
@@ -91,7 +106,8 @@ export const TRANSPORT_PREFERENCE = {
  * `virtualkbd` reports success for every keystroke whether or not anything arrives, so it cannot be allowed
  * to absorb a request on a machine where the HID stack is not acting on its reports: the caller would believe
  * the text had been typed. Once the pointer canary in {@link verifyVirtualHidInput} has come back negative,
- * the virtual keyboard is dropped from the list and the next transport is used instead.
+ * the virtual keyboard is dropped from the list — and since it is now the last entry, that leaves SendInput
+ * as the only transport — while asking for it by name still fails loudly rather than typing into nothing.
  *
  * With no verdict yet the preference is returned unchanged, so nothing is skipped on a machine where the
  * devices do work.
@@ -482,7 +498,8 @@ export function virtualHidRemedy(driver) {
         '驱动已安装并在运行（sc query vhfhid = RUNNING），缺的只有客户端：它是构建产物，不在版本库里，' +
         '一次工作区清理就会删掉它。重建客户端不需要 WDK，不需要重装驱动，也不需要重启。',
       steps: [
-        `powershell -File ${componentDir}/build-client.ps1   # 只重建客户端；不需要 WDK，不需要重启`,
+        'computer_env {action:"build"}   # 让 DSH 触发编译；不需要 WDK，不需要重装驱动，不需要重启',
+        `powershell -File ${componentDir}/build-client.ps1   # 同一条路的手工等价写法`,
         verify,
       ],
     }
@@ -493,7 +510,8 @@ export function virtualHidRemedy(driver) {
       scope: 'driver+client',
       summary: '虚拟 HID 驱动从未安装，客户端也不存在：两者都要装，而且装完驱动必须重启。',
       steps: [
-        `powershell -File ${componentDir}/build.ps1   # 构建驱动与客户端，需要 WDK（vendor/wdk/dl/wdk.nupkg）`,
+        'computer_env {action:"build", scope:"driver"}   # 让 DSH 触发编译（需要 WDK）',
+        `powershell -File ${componentDir}/build.ps1   # 手工等价写法：构建驱动与客户端，需要 WDK`,
         `powershell -File ${componentDir}/clean-install.ps1   # 先删驱动包再装，否则旧设备节点删不掉`,
         '重启：已安装的驱动要重启后才进入输入栈',
         verify,
@@ -508,9 +526,235 @@ export function virtualHidRemedy(driver) {
       'sc query vhfhid   # 确认状态；STOPPED 时先试 sc start vhfhid',
       `powershell -File ${componentDir}/clean-install.ps1   # 仍起不来就重装驱动包，需要 WDK`,
       '重启：已安装的驱动要重启后才进入输入栈',
-      `powershell -File ${componentDir}/build-client.ps1   # 驱动起来后补客户端，这一步不需要 WDK`,
+      'computer_env {action:"build"}   # 驱动起来后补客户端，这一步不需要 WDK',
       verify,
     ],
+  }
+}
+
+/* ============================================================================================ */
+/* Compiling the device channel's halves, and reporting what this machine is missing to do it    */
+/* ============================================================================================ */
+
+/**
+ * The script that builds the user-mode client — and only that. Needs a compiler and the Windows SDK.
+ */
+export const BUILD_CLIENT_SCRIPT = resolve(PLUGIN_ROOT, 'components', 'vhfkey', 'build-client.ps1')
+
+/** The script that builds the driver package as well, which additionally needs the WDK. */
+export const BUILD_SCRIPT = resolve(PLUGIN_ROOT, 'components', 'vhfkey', 'build.ps1')
+
+/** The driver package the full build produces, and the evidence that it succeeded. */
+export const DRIVER_PACKAGE = resolve(PLUGIN_ROOT, 'components', 'vhfkey', 'driver', 'vhfhid.sys')
+
+/**
+ * The prefix the build script puts on its machine-readable environment report.
+ *
+ * The report is how "it did not build" becomes "here is what this machine is missing": the script checks
+ * every requirement before compiling anything, and exits 3 with this line rather than letting the compiler
+ * fail on the first missing header. A caller parsing compiler output would learn that a file is absent, not
+ * which of several Microsoft packages provides it.
+ */
+export const ENVIRONMENT_GAPS_MARKER = 'VHF_ENVIRONMENT_GAPS'
+
+/**
+ * What each environment gap means, and what closes it.
+ *
+ * The build script reports gap ids; the explanation lives here. The split is deliberate. That script has to
+ * stay readable by Windows PowerShell 5.1 without a BOM — it is the recovery path, and a stripped BOM is
+ * exactly what silently breaks such a script — which rules out putting Chinese text in it. And a table of what
+ * is missing and what installs it is worth testing, which means living in the tested module rather than in a
+ * `throw` statement.
+ */
+const ENVIRONMENT_GAP_HELP = {
+  compiler: {
+    what: 'MSVC x64 编译器与链接器（cl.exe 与同目录的 link.exe）',
+    fix: '安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载。本机的编译器在 C:\\BuildTools 下。',
+  },
+  'sdk-include': {
+    what: 'Windows SDK 头文件（windows.h、setupapi.h、initguid.h）',
+    fix: '安装 Windows SDK 10.0.26100.0。只要 SDK，不需要 WDK。',
+  },
+  'sdk-lib': {
+    what: 'Windows SDK 库（setupapi.lib、ucrt.lib）',
+    fix: 'SDK 的库组件没装上：在同一个安装器里勾选桌面 C++ 的库，或重装 SDK 并保留库组件。',
+  },
+  'vc-include': {
+    what: 'MSVC 头文件目录（UCRT 与 STL 头）',
+    fix: 'Build Tools 的 C++ 组件不完整：重跑 Build Tools 安装器并勾选 C++ 生成工具。',
+  },
+  'msvc-lib': {
+    what: 'MSVC 库目录（libcmt.lib 所在处）',
+    fix: '同上：Build Tools 缺少 C++ 运行时库组件。',
+  },
+  wdk: {
+    what: 'WDK 包（内核头文件、KMDF 版本表、vhfkm.lib）',
+    fix: '只有构建驱动才需要它，构建客户端不需要。驱动已安装并在运行时完全不必构建：用 computer_env {action:"build"} 的默认 scope 重建客户端即可。要重装驱动才需要把 WDK 放到 vendor/wdk/dl/wdk.nupkg。',
+  },
+}
+
+/**
+ * Turn one gap id from the build script into what is missing and what installs it.
+ *
+ * An unknown id degrades to a generic entry rather than throwing: a build script that gains a new check must
+ * not make this action crash on a machine that is merely missing something.
+ *
+ * @param {{id?: string, looked?: string}} gap - one entry from the build script's report.
+ * @returns {{id: string, what: string, fix: string, looked: string|null}} the explanation.
+ */
+export function describeEnvironmentGap(gap) {
+  const id = typeof gap?.id === 'string' && gap.id !== '' ? gap.id : 'unknown'
+  const help = ENVIRONMENT_GAP_HELP[id] ?? {
+    what: `构建脚本报告的环境缺口：${id}`,
+    fix: '这条缺口还没有对应的说明；detail 里有脚本的原始输出。请把它补进 ENVIRONMENT_GAP_HELP。',
+  }
+  return {
+    id,
+    what: help.what,
+    fix: help.fix,
+    looked: typeof gap?.looked === 'string' && gap.looked !== '' ? gap.looked : null,
+  }
+}
+
+/**
+ * Read the build script's environment report out of its output.
+ *
+ * Pure, so the shape a caller acts on can be tested without a compiler and without a machine that is missing
+ * one. Returns null when there is no report at all — which is a different thing from a report saying nothing
+ * is missing, and the caller treats the two differently.
+ *
+ * @param {string} text - the build script's combined output.
+ * @returns {{ready: boolean, gaps: object[], driverReady: boolean, driverGaps: object[]}|null} the report.
+ */
+export function parseEnvironmentGaps(text) {
+  const body = typeof text === 'string' ? text : ''
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\uFEFF/, '').trim()
+    if (!line.startsWith(ENVIRONMENT_GAPS_MARKER)) continue
+
+    let parsed = null
+    try {
+      parsed = JSON.parse(line.slice(ENVIRONMENT_GAPS_MARKER.length).trim())
+    } catch {
+      return null
+    }
+    const explained = (list) => (Array.isArray(list) ? list.map(describeEnvironmentGap) : [])
+    return {
+      ready: parsed?.ready === true,
+      gaps: explained(parsed?.gaps),
+      driverReady: parsed?.driverReady === true,
+      driverGaps: explained(parsed?.driverGaps),
+    }
+  }
+  return null
+}
+
+/** The tail of a long build log: enough to diagnose, small enough to return. */
+function tailText(text, limit = 4000) {
+  const clean = typeof text === 'string' ? text.replace(/\uFEFF/g, '').trim() : ''
+  return clean.length <= limit ? clean : `…（已截断）\n${clean.slice(-limit)}`
+}
+
+/**
+ * Run a build script and return its output instead of throwing on a non-zero exit.
+ *
+ * These scripts report their failures as data — a missing toolchain exits 3 with a structured report — so a
+ * non-zero exit is a result, not an exception. `execFile` rejects on one, which is why this does not simply
+ * await it.
+ */
+async function runBuildScript(script, options = {}) {
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script]
+  try {
+    const result = await run('powershell.exe', args, {
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: options.timeoutMs ?? 300_000,
+      windowsHide: true,
+      encoding: 'buffer',
+    })
+    return { exitCode: 0, text: `${result.stdout.toString('utf8')}\n${result.stderr.toString('utf8')}` }
+  } catch (error) {
+    const stdout = (error?.stdout ?? Buffer.alloc(0)).toString('utf8')
+    const stderr = (error?.stderr ?? Buffer.alloc(0)).toString('utf8')
+    return { exitCode: typeof error?.code === 'number' ? error.code : 1, text: `${stdout}\n${stderr}` }
+  }
+}
+
+/**
+ * Build the user-mode client the device transports submit reports through.
+ *
+ * This is the compile half of reaching the device channel, and the reason it is a tool action rather than a
+ * sentence telling the reader to run a script: the client is a gitignored build product, so any working-tree
+ * cleanup deletes it while the installed driver keeps running, and the repair has to be something the agent
+ * can actually execute.
+ *
+ * It needs no WDK, no administrator and no reboot. What it can need is a compiler and the Windows SDK, and
+ * when those are absent it returns them as gaps rather than as a compiler error.
+ *
+ * @param {object} [options] - `{ timeoutMs }`.
+ * @returns {Promise<object>} `{ ok, reason, exitCode, clientPresent, built, gaps, driverGaps, driver, detail }`.
+ * @throws {AutomationError} when the build script itself is missing.
+ */
+export async function buildVirtualHidClient(options = {}) {
+  if (!existsSync(BUILD_CLIENT_SCRIPT)) {
+    throw new AutomationError(`找不到客户端构建脚本：${BUILD_CLIENT_SCRIPT}`)
+  }
+
+  const { exitCode, text } = await runBuildScript(BUILD_CLIENT_SCRIPT, options)
+  const environment = parseEnvironmentGaps(text)
+  const clientPresent = existsSync(VIRTUAL_HID_CLIENT)
+  const base = {
+    exitCode,
+    clientPresent,
+    gaps: environment?.gaps ?? [],
+    driverGaps: environment?.driverGaps ?? [],
+    detail: tailText(text),
+  }
+
+  // A gap report is a diagnosis, not a crash: the script exits 3 without compiling precisely so this can be
+  // returned as an answer the caller acts on.
+  if (environment !== null && !environment.ready) {
+    return { ...base, ok: false, reason: 'environment', built: null }
+  }
+  if (exitCode !== 0 || !clientPresent) {
+    return { ...base, ok: false, reason: 'compile-failed', built: null }
+  }
+
+  return {
+    ...base,
+    ok: true,
+    reason: null,
+    built: VIRTUAL_HID_CLIENT,
+    // The build proves the client compiles and can open the device interface; only the driver's own state
+    // says whether there was an interface to open. Asked after a successful build, never before one.
+    driver: await virtualHidDriverState(),
+  }
+}
+
+/**
+ * Build the driver package as well as the client.
+ *
+ * Only the compile happens here. Installing a kernel driver needs an administrator, changes the boot
+ * configuration for test signing and ends in a reboot, so it stays outside these tools and is reported as the
+ * remaining manual step. That distinction is the whole reason this is a separate function from the client
+ * build: the client can be recovered from nothing, the driver cannot.
+ *
+ * @param {object} [options] - `{ timeoutMs }`.
+ * @returns {Promise<object>} `{ ok, exitCode, package, clientPresent, detail }`.
+ * @throws {AutomationError} when the build script is missing.
+ */
+export async function buildVirtualHidDriver(options = {}) {
+  if (!existsSync(BUILD_SCRIPT)) {
+    throw new AutomationError(`找不到驱动构建脚本：${BUILD_SCRIPT}`)
+  }
+
+  const { exitCode, text } = await runBuildScript(BUILD_SCRIPT, options)
+  const sysPresent = existsSync(DRIVER_PACKAGE)
+  return {
+    ok: exitCode === 0 && sysPresent,
+    exitCode,
+    package: sysPresent ? DRIVER_PACKAGE : null,
+    clientPresent: existsSync(VIRTUAL_HID_CLIENT),
+    detail: tailText(text),
   }
 }
 
@@ -638,9 +882,19 @@ export class AutomationError extends Error {
 
 /**
  * Invoke the desktop helper.
+ *
+ * A parameter whose value is the empty array is passed as a bare switch rather than as a pair, which is
+ * how the helper's own `[switch]` parameters are spelled on a command line. Without that, a switch has
+ * to be modelled as a string parameter, and the two are not the same thing: PowerShell refuses the
+ * string `"true"` for a boolean and accepts it for a string, so the wrong model fails in a way that
+ * looks like a caller error.
+ *
  * @param {string} action - the helper's action name.
- * @param {object} [params] - parameters, mapped onto the helper's switches.
- * @param {object} [options] - `{ timeoutMs }`.
+ * @param {object} [params] - parameters, mapped onto the helper's switches. `[]` means a bare switch.
+ * @param {object} [options] - `{ timeoutMs, dpi }`. `dpi` pins the helper's DPI awareness for this one
+ *   call, which is the only way a caller can say which space it means: an unaware helper reports the
+ *   scaled desktop while its captures come back in physical pixels, so on a scaled display the two can
+ *   disagree by the scale factor with nothing in either number saying so.
  * @returns {Promise<object>} the parsed JSON result.
  * @throws {AutomationError} when the helper is missing or the step fails.
  */
@@ -651,8 +905,15 @@ export async function desktop(action, params = {}, options = {}) {
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', DESKTOP_SCRIPT, '-Action', action]
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null) continue
+    if (Array.isArray(value) && value.length === 0) {
+      args.push(`-${key}`)
+      continue
+    }
     args.push(`-${key}`, String(value))
   }
+  // Last, so it cannot be shadowed by a `Dpi` key in `params`: the awareness belongs to the call, not
+  // to the action's arguments.
+  if (typeof options.dpi === 'string' && options.dpi !== '') args.push('-Dpi', options.dpi)
 
   try {
     const { stdout } = await run('powershell.exe', args, {
@@ -745,7 +1006,9 @@ export async function ocr(imagePath, options = {}) {
 /**
  * Capture the screen, or one window, to a PNG.
  * @param {string} target - destination path.
- * @param {object} [options] - `{ handle }` to capture one window, or `{ region }` for a rectangle.
+ * @param {object} [options] - `{ handle }` to capture one window, `{ region }` for a rectangle,
+ *   `{ drawCursor: true }` to draw a reference mark at the pointer's own position, or `{ dpi }` to pin
+ *   the helper's coordinate space (see {@link desktop}).
  * @returns {Promise<{path: string, x: number, y: number, width: number, height: number}>} what was captured.
  */
 export async function screenshot(target, options = {}) {
@@ -756,15 +1019,39 @@ export async function screenshot(target, options = {}) {
     const { x, y, width, height } = options.region
     params.Region = `${x},${y},${width},${height}`
   }
-  return desktop('screenshot', params)
+  if (options.drawCursor === true) params.DrawCursor = []
+  return desktop('screenshot', params, { dpi: options.dpi, timeoutMs: options.timeoutMs })
+}
+
+/**
+ * Ask the helper what coordinate space it is in.
+ *
+ * Every number this returns is a measurement of the same screen from inside the process that will do
+ * the clicking, which is the only vantage point that answers the question: DPI awareness is a property
+ * of a process, so where a helper's coordinates live cannot be decided from outside it.
+ *
+ * @param {string} [dpi] - `unaware`, `system`, `permonitor`, or `permonitorv2`; omitted leaves the
+ *   helper's awareness as it is.
+ * @returns {Promise<object>} the raw report: awareness, DPI, both desktop sizes, one real capture's size, and the monitors.
+ */
+export async function spaceReport(dpi) {
+  const params = {}
+  if (typeof dpi === 'string' && dpi !== '') params.Dpi = dpi
+  return desktop('space', params)
 }
 
 /**
  * List the visible top-level windows, with titles, process ids, and bounds.
+ *
+ * The helper answers with the list as a JSON *string* inside a `value` field, which is why this parses
+ * rather than trusts: a caller that read it as an array would silently see no windows at all, and the
+ * failure would look like "nothing appeared on screen".
+ *
+ * @param {object} [options] - `{ dpi }` to pin the helper's coordinate space, as in {@link desktop}.
  * @returns {Promise<{handle: number, pid: number, title: string, x: number, y: number, width: number, height: number}[]>} the windows.
  */
-export async function windows() {
-  const result = await desktop('windows')
+export async function windows(options = {}) {
+  const result = await desktop('windows', {}, { dpi: options.dpi })
   // `windows` answers with a bare JSON array, which the helper passes through as a string.
   if (Array.isArray(result)) return result
   if (typeof result.value === 'string') {
@@ -897,10 +1184,10 @@ export async function click(spec) {
   // some controls hit-test against the last known position or a hover state, so a press arriving without a
   // preceding move can land on nothing.
   //
-  // The virtual mouse is tried first: it is a real HID device, so nothing above the HID layer can treat its
-  // input as synthetic, and its absolute positioning is accurate to within a pixel. SendInput follows, so a
-  // machine without the virtual device still works, and the transport that actually ran is reported rather
-  // than assumed.
+  // SendInput is tried first because it needs nothing installed, and the virtual mouse is the fallback — a
+  // real HID device, so nothing above the HID layer can treat its input as synthetic, and its absolute
+  // positioning is accurate to within a pixel, but it costs a compiled client and an installed driver to
+  // reach. Either way the transport that actually ran is reported rather than assumed.
   const order = spec.transport
     ? [spec.transport]
     : TRANSPORT_PREFERENCE.mouse
@@ -1061,15 +1348,188 @@ export async function clickText(needle, options = {}) {
 }
 
 /**
+ * Find a picture on screen, in screen coordinates.
+ *
+ * The same shape as {@link findText}, for a target that has no text to match: a screenshot is taken,
+ * the template is looked for inside it, and every match is reported as a screen rectangle with its
+ * centre. This is what turns "click the floppy-disk icon in the toolbar" into a coordinate.
+ *
+ * The mapping is the one a capture by this same helper always needs: the image's own pixels plus the
+ * rectangle the capture covered. Nothing is scaled, because the helper that took the picture is the
+ * helper that will be given the click, so an image pixel and a pointer pixel are the same pixel —
+ * which is exactly the fact `computer_screen {action:"structure"}` re-measures, and reports, for the
+ * case where a caller has calibrated something else.
+ *
+ * @param {string} templatePath - the picture to look for, as a PNG file.
+ * @param {object} [options] - `{ handle, region, screenshotPath, minScore, scales, maxMatches, maskThreshold, mark }`.
+ * @param {boolean} [options.context] - also read the same capture with OCR and attach the text sitting
+ *   on each match. Off by default because it roughly doubles the call; on when a match's score is the
+ *   thing being judged, since "0.87, and the label 保存 is written inside it" is a different fact from
+ *   "0.87".
+ * @param {object} [options.ocr] - `{ language, timeoutMs, scale }` for that reading.
+ * @returns {Promise<{found: boolean, matches: object[], shot: string, marked: string|null, best: object|null, faults: object[], template: object, context: object|null, elapsedMs: number}>} the matches, in screen coordinates.
+ * @throws {AutomationError} when the capture or the template cannot be read.
+ */
+export async function findImage(templatePath, options = {}) {
+  const target = options.screenshotPath ?? resolve(PLUGIN_ROOT, 'tmp', 'automation-look.png')
+  const template = resolve(String(templatePath))
+
+  let templateImage
+  try {
+    templateImage = readPngFile(template)
+  } catch (error) {
+    throw new AutomationError(`读不出模板图 ${template}：${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const shot =
+    options.handle !== undefined
+      ? await screenshot(target, { handle: options.handle })
+      : options.region !== undefined
+        ? await screenshot(target, { region: options.region })
+        : await screenshot(target)
+
+  let searchImage
+  try {
+    searchImage = readPngFile(target)
+  } catch (error) {
+    throw new AutomationError(`读不出刚截的图 ${target}：${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const result = matchTemplate(searchImage, templateImage, {
+    minScore: options.minScore,
+    maxMatches: options.maxMatches,
+    scales: options.scales,
+    maskThreshold: options.maskThreshold,
+  })
+
+  const originX = Number(shot.x ?? 0)
+  const originY = Number(shot.y ?? 0)
+
+  /*
+   * The other channel, on the same pixels.
+   *
+   * A template match is a rectangle, and the score says how much the pixels look like the template —
+   * which is all it can say. Reading the same capture with OCR costs about as much as the match did and
+   * answers the question the score cannot: what is written on it. It is a report, not a vote: nothing
+   * here re-ranks or rejects a match, because "the label I expected is not on it" is a judgement about
+   * the caller's intent, and that belongs to the caller.
+   */
+  let context = null
+  let contextLines = []
+  if (options.context === true) {
+    try {
+      const read = await ocr(target, { scale: options.ocr?.scale ?? 'auto', language: options.ocr?.language, timeoutMs: options.ocr?.timeoutMs, engine: options.ocr?.engine })
+      contextLines = read.lines ?? []
+      context = {
+        engine: read.engine,
+        language: read.language,
+        lineCount: read.lineCount,
+        elapsedMs: read.elapsedMs,
+        fault: null,
+      }
+    } catch (error) {
+      context = { engine: null, language: null, lineCount: 0, elapsedMs: 0, fault: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const matches = result.matches.map((match) => ({
+    // The whole rectangle is kept in image pixels as well as in screen pixels, because a caller
+    // checking a match against the picture has to have the picture's own numbers to check it with.
+    image: { x: match.pixel.x, y: match.pixel.y, width: match.width, height: match.height },
+    left: originX + match.pixel.x,
+    top: originY + match.pixel.y,
+    width: match.width,
+    height: match.height,
+    x: originX + Math.round(match.pixel.x + match.width / 2),
+    y: originY + Math.round(match.pixel.y + match.height / 2),
+    score: match.score,
+    difference: match.difference,
+    scale: match.scale,
+    nearbyText: options.context === true
+      ? overlappingText({ x: match.pixel.x, y: match.pixel.y, width: match.width, height: match.height }, contextLines)
+      : [],
+  }))
+
+  // A picture of the answer, so the match can be looked at instead of believed. Written only when
+  // something was found: an unmarked capture of a screen that does not contain the target says
+  // nothing that the scores do not already say.
+  let marked = null
+  if (matches.length > 0 && options.mark !== false) {
+    marked = options.markedPath ?? target.replace(/\.png$/i, '') + '-match.png'
+    try {
+      writePngFile(
+        marked,
+        annotateMatches(searchImage, matches.map((match) => match.image)),
+      )
+    } catch {
+      marked = null
+    }
+  }
+
+  return {
+    found: matches.length > 0,
+    matches,
+    shot: target,
+    marked,
+    best: result.best === null ? null : { score: result.best.score, difference: result.best.difference, x: originX + Math.round(result.best.x), y: originY + Math.round(result.best.y) },
+    faults: result.faults,
+    template: { path: template, width: templateImage.width, height: templateImage.height },
+    context,
+    scales: result.scales,
+    levels: result.levels,
+    positions: result.positions,
+    elapsedMs: result.elapsedMs,
+  }
+}
+
+/**
+ * Find a picture on screen and click it.
+ *
+ * The refusal rule is the one {@link clickText} follows, for the same reason: when the picture is not
+ * on screen nothing is clicked, there is no fallback to the nearest match, and the click that does
+ * happen goes through the same guards — the target window must be in front and must own the point.
+ *
+ * @param {string} templatePath - the picture to click.
+ * @param {object} [options] - `{ handle, index, minScore, scales, button, mark }`.
+ * @returns {Promise<{clicked: boolean, target: object|null, reason?: string, located?: object, at?: object}>} the outcome.
+ * @throws {AutomationError} when the intended window is not in front, so the click would go elsewhere.
+ */
+export async function clickImage(templatePath, options = {}) {
+  if (options.handle !== undefined) {
+    await desktop('focus', { X: options.handle })
+    const front = await desktop('foreground')
+    if (Number(front.handle) !== Number(options.handle)) {
+      throw new AutomationError(`拒绝操作：目标窗口 ${options.handle} 不在前台（当前是 ${front.handle} "${front.title}"）`)
+    }
+  }
+
+  const located = await findImage(templatePath, options)
+  if (!located.found) {
+    const best = located.best === null ? '没有可比的位置' : `最高分只有 ${located.best.score.toFixed(3)}`
+    return { clicked: false, target: null, reason: `屏幕上找不到这张图（${best}）`, located }
+  }
+
+  const index = options.index ?? 0
+  const target = located.matches[index]
+  if (target === undefined) {
+    return { clicked: false, target: null, reason: `只找到 ${located.matches.length} 处，取不到第 ${index + 1} 处`, located }
+  }
+
+  const at = await click({ x: target.x, y: target.y, handle: options.handle, button: options.button })
+  return { clicked: true, target, at, located }
+}
+
+/**
  * Type text into whatever has focus.
  *
  * The transports are tried in the order {@link TRANSPORT_PREFERENCE} gives for `keyboard`, and each
- * failure falls through to the next rather than aborting: a machine without the virtual keyboard
- * installed still types through SendInput, and a target that ignores user-mode injection can be served by
- * naming a transport explicitly.
+ * failure falls through to the next rather than aborting: a target that ignores user-mode injection can be
+ * served by naming a transport explicitly, and a machine whose device channel is not built yet still types
+ * through SendInput rather than not at all.
  *
- *   virtualkbd  a real HID device, so nothing above the HID layer can treat the input as synthetic
  *   sendinput   dependable, needs no installation, and the only path that carries non-ASCII text
+ *   virtualkbd  a real HID device, so nothing above the HID layer can treat the input as synthetic — and the
+ *               last resort, because reaching it costs a build, a driver installation and a reboot
  *
  * The transport that actually ran is returned, so a caller can tell which one it got instead of assuming.
  *

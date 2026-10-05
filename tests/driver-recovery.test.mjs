@@ -29,10 +29,24 @@ import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { classifyDriverQuery, virtualHidRemedy } from '../src/core/automation.mjs'
+import { classifyDriverQuery, describeEnvironmentGap, parseEnvironmentGaps, virtualHidRemedy } from '../src/core/automation.mjs'
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..')
 const COMPONENT = resolve(ROOT, 'components', 'vhfkey')
+
+/**
+ * A gap report in exactly the shape the build script emits, captured from a real run on a machine with no
+ * toolchain. Built with JSON.stringify so the escaping cannot be the thing under test.
+ */
+const GAP_LINE = `VHF_ENVIRONMENT_GAPS ${JSON.stringify({
+  ready: false,
+  gaps: [
+    { id: 'compiler', looked: 'C:\\BuildTools\\VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\cl.exe' },
+    { id: 'sdk-include', looked: 'C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0' },
+  ],
+  driverReady: false,
+  driverGaps: [{ id: 'wdk', looked: 'C:\\repo\\vendor\\wdk\\dl\\wdk.nupkg' }],
+})}`
 
 /** Real `sc query vhfhid` output from this machine, with the driver installed and running. */
 const RUNNING_OUTPUT = [
@@ -173,8 +187,98 @@ test('every repair ends by proving that input actually arrives', () => {
 })
 
 // ---------------------------------------------------------------------------------------------
+// Reporting what the machine is missing, so a build can be attempted by the agent
+// ---------------------------------------------------------------------------------------------
+
+test('a gap report is read back out of the build output', () => {
+  // Real build output is a wall of text; the report is one line in the middle of it, which is why it carries a
+  // marker rather than being the only thing printed.
+  const report = parseEnvironmentGaps(`some compile noise\n${GAP_LINE}\nmore noise`)
+  assert.notEqual(report, null)
+  assert.equal(report.ready, false)
+  assert.deepEqual(
+    report.gaps.map((gap) => gap.id),
+    ['compiler', 'sdk-include'],
+  )
+  assert.deepEqual(
+    report.driverGaps.map((gap) => gap.id),
+    ['wdk'],
+  )
+})
+
+test('a report saying the environment is complete reads as ready with no gaps', () => {
+  const report = parseEnvironmentGaps(`VHF_ENVIRONMENT_GAPS {"ready":true,"gaps":[],"driverReady":false,"driverGaps":[{"id":"wdk","looked":"x"}]}`)
+  assert.equal(report.ready, true)
+  assert.deepEqual(report.gaps, [])
+  // The WDK is missing, but that does not block a client build — the distinction the report exists to carry.
+  assert.equal(report.driverReady, false)
+  assert.equal(report.driverGaps.length, 1)
+})
+
+test('no report at all is distinct from a report of no gaps', () => {
+  // They mean different things: "the script did not get far enough to check" versus "nothing is missing". A
+  // caller that conflated them would report a clean environment for a script that never ran.
+  assert.equal(parseEnvironmentGaps('compilation failed: foo.obj'), null)
+  assert.equal(parseEnvironmentGaps(''), null)
+  assert.equal(parseEnvironmentGaps(undefined), null)
+  assert.equal(parseEnvironmentGaps('VHF_ENVIRONMENT_GAPS not json at all'), null)
+})
+
+test('the report survives a BOM and surrounding whitespace', () => {
+  const report = parseEnvironmentGaps(`\uFEFF${GAP_LINE}`)
+  assert.notEqual(report, null)
+  assert.equal(report.gaps.length, 2)
+})
+
+test('every gap names what is missing and what installs it', () => {
+  const report = parseEnvironmentGaps(GAP_LINE)
+  for (const gap of [...report.gaps, ...report.driverGaps]) {
+    assert.ok(gap.what.length > 8, `${gap.id} must say what is missing`)
+    assert.ok(gap.fix.length > 8, `${gap.id} must say what installs it`)
+    assert.ok(gap.looked !== null, `${gap.id} must say where it looked`)
+  }
+})
+
+test('an unknown gap id degrades to a generic entry instead of throwing', () => {
+  // The build script and this table are separate files, so one can gain a check the other has not heard of. A
+  // machine that is merely missing something must not get a crash on top of it.
+  const gap = describeEnvironmentGap({ id: 'something-new', looked: 'C:\\x' })
+  assert.equal(gap.id, 'something-new')
+  assert.equal(gap.what.length > 8, true)
+  assert.equal(gap.fix.length > 8, true)
+  assert.equal(describeEnvironmentGap({}).id, 'unknown')
+  assert.equal(describeEnvironmentGap(null).id, 'unknown')
+})
+
+test('every gap id the build script can emit has an explanation here', () => {
+  // The one direction of drift that matters: the script gains a check, this table never hears about it, and the
+  // caller is told "a gap exists" with no way to close it. Ids are read out of the script itself.
+  const script = readFileSync(resolve(COMPONENT, 'build-client.ps1'), 'utf8')
+  const ids = [...script.matchAll(/New-Gap\s+'([^']+)'/g)].map((match) => match[1])
+  assert.ok(ids.length >= 5, `expected the preflight checks to be found in the script, got ${ids.length}`)
+
+  // The fallback entry is recognised by its own wording; a real entry never starts like it.
+  for (const id of ids) {
+    const gap = describeEnvironmentGap({ id })
+    assert.equal(
+      gap.what.startsWith('构建脚本报告的环境缺口'),
+      false,
+      `gap "${id}" is emitted by build-client.ps1 but has no entry in ENVIRONMENT_GAP_HELP`,
+    )
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
 // The repair the tests describe must actually exist
 // ---------------------------------------------------------------------------------------------
+
+test('the client-only remedy tells the agent to trigger the build itself', () => {
+  // The point of the build action: a caller that cannot run shell commands still has to be able to repair the
+  // channel. The remedy therefore names the tool action first and the shell command as the manual equivalent.
+  const remedy = virtualHidRemedy({ installed: true, running: true, state: 'RUNNING' })
+  assert.match(remedy.steps[0], /computer_env \{action:"build"\}/, 'the tool action must come first')
+  assert.match(remedy.steps.join('\n'), /build-client\.ps1/, 'the manual equivalent stays documented')
+})
 
 test('the client-only entry point the remedy names exists', () => {
   // A prescribed command that is not on disk is worse than no advice: the reader concludes the repository is
@@ -184,8 +288,11 @@ test('the client-only entry point the remedy names exists', () => {
 
   const text = readFileSync(script, 'utf8')
   assert.match(text, /vhfctl\.cpp/, 'it must compile the client')
-  // The whole point of the script is that it does not go near the WDK, which is what was also deleted.
-  assert.doesNotMatch(text, /wdk\.nupkg/, 'the client-only build must not require the WDK package')
+  // The point of the script is that the WDK cannot block it, which is what was also deleted. It may still
+  // *mention* the WDK — it reports a missing one as a driver gap, so a caller is not left thinking the client
+  // needs it — but that gap must never be added to the blocking list.
+  assert.match(text, /\$driverGaps\.Add\(\(New-Gap 'wdk'/, 'a missing WDK must be reported as a driver gap')
+  assert.doesNotMatch(text, /\$gaps\.Add\(\(New-Gap 'wdk'/, 'a missing WDK must never block the client build')
   assert.doesNotMatch(text, /vhfhid\.c/, 'the client-only build must not compile the driver')
 })
 

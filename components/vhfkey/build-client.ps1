@@ -12,9 +12,8 @@
 #                therefore deletes
 #
 # So the machine can end up with a driver that is installed, running and perfectly usable, and no client to
-# submit reports with. The plugin then reports `virtualmouse`/`virtualkbd` as unavailable and every action
-# silently falls back to SendInput -- the failure this script exists to repair. That is not a hypothetical:
-# it is the state this repository was found in.
+# submit reports with. The plugin then reports the device transports as unavailable and every action silently
+# falls back to SendInput. That is not hypothetical: it is the state this repository was found in.
 #
 # Repairing it needs none of the driver toolchain. The client includes only windows.h, setupapi.h and the
 # shared vhfhid.h, and links against the Windows SDK; it needs no WDK package, no kernel headers, no KMDF
@@ -23,83 +22,169 @@
 #
 # This script therefore resolves its own toolchain rather than sharing build.ps1's. The duplication is the
 # point: a client recovery must not be blocked by a missing WDK, and that -- not the client -- is what was
-# actually deleted alongside it. Invoking build.ps1 for this would have failed on the WDK before reaching
-# the client, which is exactly what happened the first time.
+# actually deleted alongside it.
+#
+# The preflight, and why it is machine-readable
+# ---------------------------------------------
+# Before compiling anything this script checks what the machine is missing and reports it as one JSON line:
+#
+#   VHF_ENVIRONMENT_GAPS {"ready":false,"gaps":[{"id":"compiler","looked":"..."}],...}
+#
+# The caller is the `computer_env {action:"build"}` action, which turns those ids into an explanation of what
+# is missing and what installs it (see ENVIRONMENT_GAP_HELP in src/core/automation.mjs). The ids live here and
+# the prose lives there for two reasons: this file must stay readable by Windows PowerShell 5.1 without a BOM
+# -- it is the recovery path, and a missing BOM is exactly what silently breaks such a script -- and a table of
+# "what is missing, and what installs it" is worth testing, which means living in the tested module.
+#
+# A gap is reported BEFORE anything is compiled, and the script then exits 3 without writing a byte. The old
+# behaviour -- start compiling and let the compiler fail on a missing header -- told the reader which file was
+# absent but not which of several Microsoft packages provides it.
 #
 # Usage:
 #   powershell -File components/vhfkey/build-client.ps1
 #
-# build.ps1 -ClientOnly calls this script, and its own step 4 does too, so the client is built by one piece
-# of code rather than three.
+# build.ps1 -ClientOnly calls this script, and its own step 4 does too, so the client is built by one piece of
+# code rather than three.
 #
 # Encoding note: this file is deliberately ASCII-only, so Windows PowerShell 5.1 needs no BOM to read it.
 # tests/encoding.test.mjs enforces a BOM on any .ps1 that does contain non-ASCII text; adding Chinese here
-# means adding one.
+# means adding one, and a BOM is one edit away from being stripped again.
 
 $ErrorActionPreference = 'Stop'
 
 $component = $PSScriptRoot
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $output = Join-Path $component 'out'
 $build = Join-Path $component 'build'
-New-Item -ItemType Directory -Force -Path $output, $build | Out-Null
 
 function Step($text) { Write-Output ''; Write-Output "=== $text ===" }
 
 # ---------------------------------------------------------------------------------------------
-Step '1. toolchain (compiler and Windows SDK only -- no WDK)'
+# Environment preflight
 # ---------------------------------------------------------------------------------------------
+# Every requirement is checked here and recorded as a gap rather than thrown, so one run answers the whole
+# question -- "what is missing to build this, and what about the driver" -- instead of failing on the first
+# thing and leaving the rest unknown.
 
-$cl = 'C:\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe'
-if (-not (Test-Path $cl)) {
+$gaps = New-Object System.Collections.ArrayList
+$driverGaps = New-Object System.Collections.ArrayList
+
+function New-Gap($id, $looked) { return [ordered]@{ id = $id; looked = $looked } }
+
+function Emit-Environment($ready) {
+  # -Compress keeps this on one line, which is what makes it findable in a stream of build output.
+  $payload = [ordered]@{
+    ready       = $ready
+    gaps        = @($script:gaps)
+    driverReady = (@($script:driverGaps).Count -eq 0)
+    driverGaps  = @($script:driverGaps)
+  }
+  Write-Output ('VHF_ENVIRONMENT_GAPS ' + ($payload | ConvertTo-Json -Compress -Depth 6))
+}
+
+Step '1. environment preflight'
+
+# The compiler and linker. link.exe ships beside cl.exe, so finding one finds both.
+$cl = $null
+$clDefault = 'C:\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe'
+if (Test-Path $clDefault) {
+  $cl = $clDefault
+} elseif (Test-Path 'C:\BuildTools') {
+  # The root is tested before recursing, and that is not defensive tidiness. `Get-ChildItem -Recurse` against
+  # a path that does not exist does not fail -- it HANGS: measured on this machine, still enumerating after
+  # three minutes, with and without -Filter. This branch IS the "no toolchain" case the preflight exists to
+  # report, so without the guard the gap report would never be reached on the machine that needs it, and the
+  # symptom would be a build that hangs forever instead of one that explains itself.
   $found = Get-ChildItem 'C:\BuildTools' -Recurse -Filter 'cl.exe' -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
-  if ($null -eq $found) {
-    throw 'cl.exe not found under C:\BuildTools; the Build Tools installation is incomplete'
-  }
-  $cl = $found.FullName
+  if ($null -ne $found) { $cl = $found.FullName }
 }
-$binDir = Split-Path $cl -Parent
-Write-Output "  compiler: $binDir"
+if ($null -eq $cl) {
+  [void]$gaps.Add((New-Gap 'compiler' 'C:\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe'))
+  $binDir = $null
+} else {
+  $binDir = Split-Path $cl -Parent
+  Write-Output "  compiler: $binDir"
+}
 
+# The Windows SDK headers and libraries. These are all the client needs; the SDK alone is enough.
 $sdkInclude = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0'
 $sdkLib = 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0'
-if (-not (Test-Path $sdkInclude)) { throw "Windows SDK include not found: $sdkInclude" }
-if (-not (Test-Path $sdkLib)) { throw "Windows SDK lib not found: $sdkLib" }
-Write-Output "  sdk include: $sdkInclude"
-Write-Output "  sdk lib:     $sdkLib"
+if (Test-Path $sdkInclude) {
+  Write-Output "  sdk include: $sdkInclude"
+} else {
+  [void]$gaps.Add((New-Gap 'sdk-include' $sdkInclude))
+}
+$sdkUmLib = Join-Path $sdkLib 'um\x64'
+$sdkUcrtLib = Join-Path $sdkLib 'ucrt\x64'
+if ((Test-Path (Join-Path $sdkUmLib 'setupapi.lib')) -and (Test-Path (Join-Path $sdkUcrtLib 'ucrt.lib'))) {
+  Write-Output "  sdk lib:     $sdkLib"
+} else {
+  [void]$gaps.Add((New-Gap 'sdk-lib' (Join-Path $sdkUmLib 'setupapi.lib')))
+}
 
 # CRC32 support for the environment: some SDK headers include crt headers that expect it.
 $vcInclude = 'C:\BuildTools\VC\Tools\MSVC\14.44.35207\include'
-if (-not (Test-Path $vcInclude)) {
-  # The toolset version in the path above is the one this machine had; a different one is found rather
-  # than assumed, because guessing this path wrong has already cost a build cycle here.
-  $candidate = Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue |
+if ((-not (Test-Path $vcInclude)) -and (Test-Path 'C:\BuildTools\VC\Tools\MSVC')) {
+  # The toolset version in the path above is the one this machine had; a different one is found rather than
+  # assumed, because guessing this path wrong has already cost a build cycle here.
+  $vcInclude = Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue |
     Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'include' } |
     Where-Object { Test-Path $_ } | Select-Object -First 1
-  if ($null -eq $candidate) { throw 'MSVC include directory not found under C:\BuildTools' }
-  $vcInclude = $candidate
 }
-Write-Output "  vc include:  $vcInclude"
+if ($null -ne $vcInclude -and (Test-Path $vcInclude)) {
+  Write-Output "  vc include:  $vcInclude"
+} else {
+  [void]$gaps.Add((New-Gap 'vc-include' 'C:\BuildTools\VC\Tools\MSVC\*\include'))
+  $vcInclude = $null
+}
 
-# The MSVC library directory is not derived from the toolset path by counting parent hops: that path shape
-# has already been guessed wrong once. It is located by looking for a known library instead.
+# The MSVC library directory is not derived from the toolset path by counting parent hops: that path shape has
+# already been guessed wrong once. It is located by looking for a known library instead. Guarded by Test-Path
+# for the same reason as the compiler search above: a recursive walk of a missing root hangs.
 $msvcLib = $null
-foreach ($candidate in (Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue)) {
-  $lib = Join-Path $candidate.FullName 'lib\x64'
-  if (Test-Path (Join-Path $lib 'libcmt.lib')) { $msvcLib = $lib; break }
+$msvcRoot = 'C:\BuildTools\VC\Tools\MSVC'
+if (Test-Path $msvcRoot) {
+  foreach ($candidate in (Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue)) {
+    $lib = Join-Path $candidate.FullName 'lib\x64'
+    if (Test-Path (Join-Path $lib 'libcmt.lib')) { $msvcLib = $lib; break }
+  }
+  if ($null -eq $msvcLib) {
+    $found = Get-ChildItem $msvcRoot -Recurse -Filter 'libcmt.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $msvcLib = $found.DirectoryName }
+  }
 }
-if ($null -eq $msvcLib) {
-  $found = Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Recurse -Filter 'libcmt.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($found) { $msvcLib = $found.DirectoryName }
+if ($null -ne $msvcLib) {
+  Write-Output "  msvc lib:    $msvcLib"
+} else {
+  [void]$gaps.Add((New-Gap 'msvc-lib' 'C:\BuildTools\VC\Tools\MSVC\*\lib\x64\libcmt.lib'))
 }
-if ($null -eq $msvcLib) { throw 'MSVC x64 library directory not found (looked for libcmt.lib)' }
-Write-Output "  msvc lib:    $msvcLib"
 
-$sdkUmLib = Join-Path $sdkLib 'um\x64'
-$sdkUcrtLib = Join-Path $sdkLib 'ucrt\x64'
-if (-not (Test-Path (Join-Path $sdkUmLib 'setupapi.lib'))) {
-  throw "setupapi.lib not found in $sdkUmLib; the Windows SDK libraries are incomplete"
+# The WDK is needed to build the DRIVER and for nothing else, so its absence is reported separately and must
+# not block a client build. Reporting it at all matters: a caller told only "no WDK" would go and fetch several
+# hundred megabytes for a build that must not happen, because the driver it would produce is already installed.
+$wdkNupkg = Join-Path $repoRoot 'vendor\wdk\dl\wdk.nupkg'
+if (-not (Test-Path $wdkNupkg)) {
+  [void]$driverGaps.Add((New-Gap 'wdk' $wdkNupkg))
 }
+
+if ($gaps.Count -gt 0) {
+  Step 'environment gaps: this machine cannot build the client'
+  foreach ($gap in $gaps) { Write-Output ("  missing: " + $gap.id + "`n      looked in: " + $gap.looked) }
+  Write-Output ''
+  Write-Output '  Nothing was compiled and nothing was written.'
+  Write-Output '  The caller turns these ids into what is missing and what installs it.'
+  Emit-Environment $false
+  exit 3
+}
+
+if ($driverGaps.Count -gt 0) {
+  Write-Output ''
+  Write-Output ('  note: the driver cannot be built here either (missing: ' + (($driverGaps | ForEach-Object { $_.id }) -join ', ') + ')')
+  Write-Output '        that does not block the client, and an already-installed driver needs no rebuild.'
+}
+
+New-Item -ItemType Directory -Force -Path $output, $build | Out-Null
 
 # ---------------------------------------------------------------------------------------------
 Step '2. compile the client'
@@ -197,4 +282,5 @@ Write-Output '  client build: OK'
 # script in step 4, which on a fresh setup runs BEFORE the driver is installed, and a build that succeeded
 # there must not be reported as a failure. Whether the device channel actually works is a separate question,
 # answered by computer_env {action:"verify_pointer"} rather than by this script's status.
+Emit-Environment $true
 exit 0

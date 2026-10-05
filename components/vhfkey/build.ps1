@@ -54,6 +54,12 @@ Step '1. toolchain'
 
 $cl = 'C:\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe'
 if (-not (Test-Path $cl)) {
+  if (-not (Test-Path 'C:\BuildTools')) {
+    throw 'cl.exe not found: C:\BuildTools does not exist, so the Build Tools are missing entirely'
+  }
+  # The root is tested before recursing, and not out of tidiness: `Get-ChildItem -Recurse` on a path that does
+  # not exist does not fail, it HANGS — measured on this machine, still enumerating after three minutes, with
+  # and without -Filter. Without the guard a machine with no Build Tools hangs here instead of saying why.
   $found = Get-ChildItem 'C:\BuildTools' -Recurse -Filter 'cl.exe' -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
   if ($null -eq $found) {
@@ -255,15 +261,19 @@ $sys = Join-Path $output 'vhfhid.sys'
 # literal produces two separate arguments, and the linker then reports the option as having no
 # argument — a message that points at the option rather than at the concatenation that split it.
 # The MSVC library directory is not derived from the toolset path by counting parent hops: that path
-# shape has already been guessed wrong once. It is located by looking for a known library instead.
+# shape has already been guessed wrong once. It is located by looking for a known library instead, and the
+# root is tested first because a recursive walk of a missing root hangs rather than failing.
 $msvcLib = $null
-foreach ($candidate in (Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue)) {
-  $lib = Join-Path $candidate.FullName 'lib\x64'
-  if (Test-Path (Join-Path $lib 'libcmt.lib')) { $msvcLib = $lib; break }
-}
-if ($null -eq $msvcLib) {
-  $found = Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Recurse -Filter 'libcmt.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($found) { $msvcLib = $found.DirectoryName }
+$msvcRoot = 'C:\BuildTools\VC\Tools\MSVC'
+if (Test-Path $msvcRoot) {
+  foreach ($candidate in (Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue)) {
+    $lib = Join-Path $candidate.FullName 'lib\x64'
+    if (Test-Path (Join-Path $lib 'libcmt.lib')) { $msvcLib = $lib; break }
+  }
+  if ($null -eq $msvcLib) {
+    $found = Get-ChildItem $msvcRoot -Recurse -Filter 'libcmt.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $msvcLib = $found.DirectoryName }
+  }
 }
 if ($null -eq $msvcLib) { throw 'MSVC x64 library directory not found (looked for libcmt.lib)' }
 Write-Output "  msvc lib:    $msvcLib"

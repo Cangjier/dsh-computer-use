@@ -30,16 +30,27 @@ test('every preferred transport is a known transport', () => {
   }
 })
 
-test('keyboard prefers the virtual HID keyboard and falls back to SendInput', () => {
-  // The device first because nothing above the HID layer can tell it from a real keyboard; SendInput second
-  // because it is dependable and is the only path that can type Chinese.
-  assert.deepEqual(TRANSPORT_PREFERENCE.keyboard, ['virtualkbd', 'sendinput'])
+test('keyboard tries SendInput first and reaches for the device only after it', () => {
+  // The device is the better transport — nothing above the HID layer can tell it from a real keyboard — but it
+  // is the expensive one to reach: a client that has to be compiled on this machine, a driver that has to be
+  // installed, test signing that has to stay on, and a reboot. SendInput is part of Windows and needs none of
+  // that, so it goes first and the device is the last resort.
+  assert.deepEqual(TRANSPORT_PREFERENCE.keyboard, ['sendinput', 'virtualkbd'])
 })
 
-test('mouse prefers the virtual HID mouse and falls back to SendInput', () => {
-  // It is a real HID device with absolute positioning, measured accurate to within a pixel, so nothing above
-  // the HID layer can treat its input as synthetic.
-  assert.deepEqual(TRANSPORT_PREFERENCE.mouse, ['virtualmouse', 'sendinput'])
+test('mouse tries SendInput first and reaches for the device only after it', () => {
+  // Same trade for the pointer: the virtual mouse is a real HID device with absolute positioning measured to
+  // within a pixel, but SendInput costs nothing to try.
+  assert.deepEqual(TRANSPORT_PREFERENCE.mouse, ['sendinput', 'virtualmouse'])
+})
+
+test('the device is last in both orders, never first', () => {
+  // Asserted as a property rather than only as the two lists above, because the whole point of the change is
+  // the position of the device, and a future edit that reorders one list should have to say so here.
+  assert.equal(TRANSPORT_PREFERENCE.mouse[0], 'sendinput')
+  assert.equal(TRANSPORT_PREFERENCE.keyboard[0], 'sendinput')
+  assert.equal(TRANSPORT_PREFERENCE.mouse[TRANSPORT_PREFERENCE.mouse.length - 1], 'virtualmouse')
+  assert.equal(TRANSPORT_PREFERENCE.keyboard[TRANSPORT_PREFERENCE.keyboard.length - 1], 'virtualkbd')
 })
 
 test('the Interception filter-driver transport is gone, not merely deprioritised', () => {

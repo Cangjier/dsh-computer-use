@@ -18,7 +18,31 @@
 #   desktop.ps1 -Action text -Text "你好"
 #   desktop.ps1 -Action key -Text "^s"
 #   desktop.ps1 -Action screen
+#   desktop.ps1 -Action space [-Dpi unaware|system|permonitor|permonitorv2]
 #   desktop.ps1 -Action windows
+#   desktop.ps1 -Action shell [-Dpi permonitorv2]
+#
+# DPI awareness is a parameter because it changes the answer to every other action.
+#
+# Windows does not have one coordinate system; it has one per process, chosen by the process's DPI
+# awareness and invisible in every value it returns. Measured on this machine, at 125%:
+#
+#   unaware      GetSystemMetrics = 1408x715, GetCursorPos = (870,410), a screenshot is 1408x715
+#   per-monitor  GetSystemMetrics = 1760x894, GetCursorPos = (1088,513), a screenshot is 1760x894
+#
+# Both are correct and they are 1.25 apart, so a coordinate from a screenshot and a coordinate handed
+# to a click can disagree by 25% with nothing in either number saying so.
+#
+# The default here is `default` — leave whatever the host gave us. That is a decision rather than a
+# shrug: a coordinate only means something inside the process that produced it, so the helper's
+# awareness has to match the awareness of whatever the coordinate came from, and for a caller comparing
+# against an ordinary application's own report the unaware view is the one that matches. What matters is
+# that the choice is *knowable* rather than assumed — which is what `space` and
+# `computer_env {action:"dpi"}` are for — and that a genuine disagreement is measured rather than
+# modelled, which is what `computer_env {action:"calibrate"}` is for.
+#
+# Setting it explicitly is how a caller visits the disagreement on purpose: `-Dpi permonitorv2` gives the
+# physical desktop, which on this machine is 1760x894 where the unaware view is 1408x715.
 
 param(
   [Parameter(Mandatory = $true)][string]$Action,
@@ -30,10 +54,68 @@ param(
   [double]$Duration = 0.15,
   [ValidateSet('left', 'right', 'middle')][string]$Button = 'left',
   [int]$Count = 1,
-  [int]$Amount = -3
+  [int]$Amount = -3,
+  # A switch, because that is what it is: the Node caller passes the bare name, and the helper's own
+  # switch syntax is what decides it. Modelling it as a value-taking parameter would be a lie about a
+  # flag that has no value.
+  [switch]$DrawCursor,
+  [ValidateSet('default', 'unaware', 'system', 'permonitor', 'permonitorv2')][string]$Dpi = 'default'
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Pin DPI awareness before any window, bitmap, or GDI+ call is made, because one of the first things
+# this script does is build a Bitmap — and once a process has touched a UI surface, Windows fixes its
+# DPI awareness and later requests are refused rather than honoured. `Add-Type` itself is safe: it
+# loads assemblies, it does not create windows. Asking for `default` changes nothing and leaves the
+# host's own awareness in place, which is both the historical behaviour and what the measurement in
+# the header was taken under.
+$dpiRequested = $Dpi
+$dpiApplied = $null
+if ($Dpi -ne 'default') {
+  $dpiSignature = @'
+using System;
+using System.Runtime.InteropServices;
+public static class DpiBootstrap {
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+
+    public static int Awareness() {
+        try { return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()); }
+        catch { return -1; }
+    }
+
+    /// Ask for one awareness level. Returns a short verdict rather than throwing: a failure here is
+    /// a fact to report, not a reason to refuse to take a screenshot.
+    public static string Apply(string mode) {
+        try {
+            long value;
+            switch (mode) {
+                case "unaware": value = -1; break;
+                case "system": value = -2; break;
+                case "permonitor": value = -3; break;
+                case "permonitorv2": value = -4; break;
+                default: return "unknown mode " + mode;
+            }
+            if (SetProcessDpiAwarenessContext(new IntPtr(value))) return "ok";
+            int code = Marshal.GetLastWin32Error();
+            // 5 is ERROR_ACCESS_DENIED, which Windows returns when awareness is already fixed --
+            // usually because the host process set one and a child cannot change it. Fall back to the
+            // older API, which some hosts permit where the newer one is refused.
+            int legacy = SetProcessDpiAwareness(mode == "unaware" ? 0 : mode == "system" ? 1 : 2);
+            return "SetProcessDpiAwarenessContext refused (error " + code + "); SetProcessDpiAwareness=" + legacy;
+        } catch (Exception error) {
+            return "threw: " + error.Message;
+        }
+    }
+}
+'@
+  Add-Type -TypeDefinition $dpiSignature -ErrorAction Stop
+  $dpiApplied = [DpiBootstrap]::Apply($Dpi)
+}
 
 # Force UTF-8 on the way out. PowerShell 5.1 writes stdout using the console code page, so window
 # titles and any other Chinese text reach a Node parent as mojibake. JSON still parses in that
@@ -52,6 +134,19 @@ public static class Desktop {
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    /// The shell's own bookkeeping, for the one question only it can answer: is the taskbar hidden
+    /// until the pointer reaches the edge. A tray that cannot be seen cannot be clicked, and this is
+    /// the difference between "the icon is not there" and "the whole bar is off-screen".
+    [StructLayout(LayoutKind.Sequential)]
+    public struct APPBARDATA {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct INPUT {
@@ -77,6 +172,106 @@ public static class Desktop {
 
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    /// The pointer in physical pixels, whatever this process's DPI awareness is.
+    ///
+    /// GetCursorPos answers in the caller's own space and is therefore the wrong instrument for
+    /// asking "what is the truth": it returns the physical position to an aware process and the
+    /// scaled one to an unaware process. This one always answers physically, which is what makes it
+    /// the fixed point that the two virtualised views can be compared against.
+    [DllImport("user32.dll")] public static extern bool GetPhysicalCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int index);
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorProc callback, IntPtr param);
+    public delegate bool MonitorProc(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr param);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    /// The current cursor's bitmap, as a shared handle.
+    ///
+    /// Cursor and Icon are the same handle type in the Win32 API; the SM_CXCURSOR/SM_CYCURSOR metrics
+    /// give its size, and DrawIcon renders it. The system arrow of the "normal select" scheme is the one
+    /// reference mark this script draws, and only during calibration.
+    [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+    [DllImport("user32.dll")] public static extern bool DrawIcon(IntPtr hdc, int x, int y, IntPtr icon);
+    [DllImport("user32.dll")] public static extern bool GetIconInfo(IntPtr icon, out ICONINFO info);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ICONINFO {
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    public static int CursorWidth() { return GetSystemMetrics(13); }
+    public static int CursorHeight() { return GetSystemMetrics(14); }
+
+    /// Where the cursor's own hot spot is, relative to the top-left of its bitmap.
+    ///
+    /// Reported because it is the difference between "where the pointer is" and "where its picture
+    /// starts": a calibration that confused the two would be wrong by the hot spot, a few pixels for the
+    /// arrow and more for a crosshair.
+    public static string CursorHotspot() {
+        IntPtr cursor = LoadCursor(IntPtr.Zero, new IntPtr(32512)); // IDC_ARROW
+        if (cursor == IntPtr.Zero) return "";
+        ICONINFO info;
+        if (!GetIconInfo(cursor, out info)) return "";
+        if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
+        if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
+        return info.xHotspot + "," + info.yHotspot;
+    }
+
+    /// Draw the system arrow into a bitmap whose origin is the captured region's top-left.
+    ///
+    /// `x,y` are screen coordinates, so the mark lands at the same point the pointer occupies: the
+    /// difference between this capture and a clean one is a picture of where the pointer is *as the
+    /// capture pipeline sees it*. The hot spot is subtracted because the arrow's bitmap starts at the
+    /// pixel before its tip.
+    ///
+    /// CopyFromScreen does not include the cursor at all, which is exactly why this is drawn: a reference
+    /// mark whose position is known independently of the picture is what makes the measurement a
+    /// comparison rather than a guess.
+    public static bool CursorInto(System.Drawing.Bitmap bitmap, int screenX, int screenY, int originX, int originY) {
+        IntPtr cursor = LoadCursor(IntPtr.Zero, new IntPtr(32512));
+        if (cursor == IntPtr.Zero) return false;
+        int hotX = 0;
+        int hotY = 0;
+        ICONINFO info;
+        if (GetIconInfo(cursor, out info)) {
+            hotX = info.xHotspot;
+            hotY = info.yHotspot;
+            if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
+            if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
+        }
+        var graphics = System.Drawing.Graphics.FromImage(bitmap);
+        try {
+            IntPtr hdc = graphics.GetHdc();
+            try {
+                return DrawIcon(hdc, screenX - originX - hotX, screenY - originY - hotY, cursor);
+            } finally {
+                graphics.ReleaseHdc(hdc);
+            }
+        } finally {
+            graphics.Dispose();
+        }
+    }
+
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -95,6 +290,14 @@ public static class Desktop {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr param);
     public delegate bool EnumProc(IntPtr hWnd, IntPtr param);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string windowName);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string windowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder text, int max);
+    [DllImport("shell32.dll")]
+    public static extern IntPtr SHAppBarMessage(int message, ref APPBARDATA data);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint count, INPUT[] inputs, int size);
@@ -320,6 +523,101 @@ public static class Desktop {
         return r.Left + "," + r.Top + "," + w + "," + h;
     }
 
+    /// The window's class name.
+    ///
+    /// The class, not the title, is what identifies a shell surface: the taskbar, the notification
+    /// area, the hidden-icons flyout and a Win32 popup menu all have EMPTY titles, so a caller that
+    /// only reads titles cannot tell them apart -- or find them at all.
+    public static string ClassOf(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return "";
+        var sb = new System.Text.StringBuilder(256);
+        GetClassName(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    /// A window as a JSON object, with its class, visibility, owner process and rectangle.
+    /// `rect` is null when the window has no area, which is a real state: the tray's pinned-icons
+    /// toolbar measures 0x0 when nothing is pinned, and a zeroed rectangle must not be read as a
+    /// position at the origin.
+    public static string WindowObject(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return "null";
+        uint pid; GetWindowThreadProcessId(hWnd, out pid);
+        RECT r; GetWindowRect(hWnd, out r);
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        string rect = (IsWindow(hWnd) && w > 0 && h > 0)
+            ? "{\"x\":" + r.Left + ",\"y\":" + r.Top + ",\"width\":" + w + ",\"height\":" + h + "}"
+            : "null";
+        return "{\"handle\":" + hWnd.ToInt64() +
+               ",\"class\":\"" + ClassOf(hWnd).Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" +
+               ",\"visible\":" + (IsWindowVisible(hWnd) ? "true" : "false") +
+               ",\"pid\":" + pid +
+               ",\"rect\":" + rect + "}";
+    }
+
+    /// Every immediate child of a window, as a JSON array.
+    ///
+    /// This is how the notification area is taken apart: its children are the chevron button, the
+    /// pinned-icons toolbar, the pager holding the visible icons, the clock and the two buttons at
+    /// the right edge. The walk is bounded, because a malformed parent/child cycle would otherwise
+    /// spin forever inside a helper whose caller only waits 60 seconds.
+    public static string ChildrenJson(IntPtr parent) {
+        var parts = new System.Collections.Generic.List<string>();
+        if (parent != IntPtr.Zero) {
+            IntPtr child = IntPtr.Zero;
+            int guard = 0;
+            while (guard++ < 256) {
+                child = FindWindowEx(parent, child, null, null);
+                if (child == IntPtr.Zero) break;
+                parts.Add(WindowObject(child));
+            }
+        }
+        return "[" + string.Join(",", parts.ToArray()) + "]";
+    }
+
+    /// The Win32 popup menu that is open, or zero.
+    ///
+    /// Menus are top-level windows of the class "#32768" -- the number is not a name anybody chose,
+    /// it is the atom Windows gives them. Finding it is how "did a menu really open" is answered
+    /// without looking at pixels; the pixels are still what says what the items SAY.
+    public static IntPtr PopupMenu() {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, param) => {
+            if (!IsWindowVisible(hwnd)) return true;
+            if (ClassOf(hwnd) != "#32768") return true;
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    /// The state a taskbar-tray action needs before it can decide anything.
+    ///
+    /// Reported as measurements rather than conclusions: the caller gets the windows, their classes,
+    /// their rectangles and whether the flyout is open, and decides for itself what to click.
+    public static string TrayReport() {
+        IntPtr bar = FindWindow("Shell_TrayWnd", null);
+        IntPtr area = bar == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(bar, IntPtr.Zero, "TrayNotifyWnd", null);
+        IntPtr overflow = FindWindow("NotifyIconOverflowWindow", null);
+        IntPtr popup = PopupMenu();
+
+        var barData = new APPBARDATA();
+        barData.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+        SHAppBarMessage(0x00000004, ref barData); // ABM_GETSTATE
+
+        return "{\"taskbar\":" + WindowObject(bar) +
+               ",\"notifyArea\":" + WindowObject(area) +
+               ",\"notifyAreaChildren\":" + ChildrenJson(area) +
+               ",\"overflow\":" + WindowObject(overflow) +
+               ",\"overflowChildren\":" + ChildrenJson(overflow) +
+               ",\"popup\":" + WindowObject(popup) +
+               ",\"autoHide\":" + ((int)barData.lParam & 0x00000001) +
+               ",\"alwaysOnTop\":" + ((((int)barData.lParam & 0x00000002) != 0) ? "true" : "false") +
+               ",\"screen\":{\"width\":" + GetSystemMetrics(0) + ",\"height\":" + GetSystemMetrics(1) + "}" +
+               ",\"virtual\":{\"x\":" + GetSystemMetrics(76) + ",\"y\":" + GetSystemMetrics(77) +
+               ",\"width\":" + GetSystemMetrics(78) + ",\"height\":" + GetSystemMetrics(79) + "}}";
+    }
+
     public static string[] ListWindows() {
         var results = new System.Collections.Generic.List<string>();
         EnumWindows((hwnd, param) => {
@@ -398,6 +696,87 @@ public static class Desktop {
     }
 
     public static bool IsForeground(IntPtr hwnd) { return GetForegroundWindow() == hwnd; }
+
+    /// This thread's DPI awareness, as a word rather than a number.
+    ///
+    /// The number is what the OS returns and the word is what a caller can act on; both are reported,
+    /// because a number nobody recognises invites the reader to guess which way round they are.
+    public static string AwarenessName() {
+        try {
+            int awareness = GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext());
+            switch (awareness) {
+                case 0: return "unaware";
+                case 1: return "system";
+                case 2: return "per-monitor";
+                case 3: return "per-monitor-v2";
+                default: return "unknown";
+            }
+        } catch {
+            // The API is Windows 10 1607 and later; on anything older the honest answer is that it
+            // cannot be asked, not that the process is unaware.
+            return "unavailable";
+        }
+    }
+
+    /// The numeric awareness the thread reports, or -1 when the API cannot be asked.
+    public static int Awareness() {
+        try { return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()); }
+        catch { return -1; }
+    }
+
+    /// The DPI the system reports, and the DPI this process's own screen is drawn at.
+    ///
+    /// The two differ in exactly the case that matters: an unaware process is told 96 and shown a
+    /// smaller desktop, an aware one is told the monitor's real DPI. `deviceCaps` is read from the
+    /// screen DC, which is the value GDI+ itself will use when it copies pixels -- so it is the
+    /// number that explains the size of the bitmap a screenshot comes back as.
+    public static int DeviceCapsDpi() {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try { return GetDeviceCaps(dc, 88); }
+        finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    public static int DeviceCapsWidth() {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try { return GetDeviceCaps(dc, 8); }
+        finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    public static int DeviceCapsHeight() {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try { return GetDeviceCaps(dc, 10); }
+        finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    /// Every display, with its rectangle and its own effective DPI.
+    ///
+    /// Enumerated through EnumDisplayMonitors rather than WM_DISPLAYCHANGE, so this works in a
+    /// one-shot process. The DPI is asked per monitor because a desktop can mix scales, and a caller
+    /// converting a coordinate across two of them needs each one's own factor -- a single global
+    /// ratio is only correct when every display agrees, which is precisely what this report lets a
+    /// caller find out.
+    public static string[] Monitors() {
+        var results = new System.Collections.Generic.List<string>();
+        // A named method rather than a lambda: the delegate takes a `ref RECT`, and mixing an explicit
+        // ref parameter with implicitly typed ones is not a lambda this compiler accepts.
+        MonitorProc collect = delegate(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr param) {
+            uint dpiX = 0, dpiY = 0;
+            try { GetDpiForMonitor(monitor, 0, out dpiX, out dpiY); } catch { }
+            var info = new MONITORINFO();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            bool primary = false;
+            if (GetMonitorInfo(monitor, ref info)) {
+                primary = (info.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+            }
+            results.Add("{\"primary\":" + (primary ? "true" : "false") + "," +
+                        "\"logicalX\":" + rect.Left + ",\"logicalY\":" + rect.Top + "," +
+                        "\"logicalWidth\":" + (rect.Right - rect.Left) + ",\"logicalHeight\":" + (rect.Bottom - rect.Top) + "," +
+                        "\"dpi\":" + dpiX + ",\"dpiY\":" + dpiY + "}");
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, collect, IntPtr.Zero);
+        return results.ToArray();
+    }
 }
 '@
 
@@ -421,7 +800,89 @@ switch ($Action) {
   'cursor' {
     $p = New-Object Desktop+POINT
     [void][Desktop]::GetCursorPos([ref]$p)
-    Write-Result @{ ok = $true; x = $p.X; y = $p.Y }
+    $physical = New-Object Desktop+POINT
+    [void][Desktop]::GetPhysicalCursorPos([ref]$physical)
+    $hotspot = [Desktop]::CursorHotspot()
+    Write-Result @{
+      ok = $true
+      x = $p.X
+      y = $p.Y
+      # The same pointer in physical pixels. Reported alongside rather than instead of, because the
+      # two agree only when this process is aware -- and when they disagree, the pair is the clearest
+      # possible statement of which space a click coordinate belongs to.
+      physicalX = $physical.X
+      physicalY = $physical.Y
+      # The pointer's own bitmap: how big it is and where its hot spot sits inside it. A caller that
+      # draws a reference mark or probes near an edge needs both.
+      cursorWidth = [Desktop]::CursorWidth()
+      cursorHeight = [Desktop]::CursorHeight()
+      cursorHotspot = $hotspot
+      awareness = [Desktop]::AwarenessName()
+      space = $(if ([Desktop]::AwarenessName() -eq 'unaware') { 'logical' } else { 'physical' })
+    }
+  }
+
+  'space' {
+    # The one action that exists to answer "which coordinate space am I in", with the evidence.
+    #
+    # Every number here is a separate measurement rather than a consequence of another: the metrics
+    # and the capture are both asked, because a mismatch between them is exactly the fault this
+    # action is for -- a screenshot that does not match the pointer space it will be clicked in.
+    $logicalW = [Desktop]::GetSystemMetrics(78)
+    $logicalH = [Desktop]::GetSystemMetrics(79)
+    $virtualX = [Desktop]::GetSystemMetrics(76)
+    $virtualY = [Desktop]::GetSystemMetrics(77)
+    $capsW = [Desktop]::DeviceCapsWidth()
+    $capsH = [Desktop]::DeviceCapsHeight()
+
+    # One real capture, because for a screenshot the bitmap's size *is* the answer and GDI+ has the
+    # last word on it. Done with a scratch file in the temp directory and deleted immediately: this
+    # action's whole job is to be cheap and side-effect-free, and a caller should be able to run it
+    # before every other action without accumulating files.
+    $probePath = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('dsh-space-' + [Guid]::NewGuid().ToString('N') + '.png'))
+    $captureW = 0; $captureH = 0; $captureError = $null
+    try {
+      if ($logicalW -gt 0 -and $logicalH -gt 0) {
+        $probe = New-Object System.Drawing.Bitmap($logicalW, $logicalH)
+        $g = [System.Drawing.Graphics]::FromImage($probe)
+        $g.CopyFromScreen($virtualX, $virtualY, 0, 0, (New-Object System.Drawing.Size($logicalW, $logicalH)))
+        $g.Dispose()
+        $probe.Save($probePath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $captureW = $probe.Width; $captureH = $probe.Height
+        $probe.Dispose()
+      }
+    } catch {
+      $captureError = $_.Exception.Message
+    } finally {
+      if (Test-Path -LiteralPath $probePath) { Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue }
+    }
+
+    $monitors = [Desktop]::Monitors()
+    # ConvertTo-Json rather than hand-built text: the capture error is an arbitrary Windows message
+    # and hand-escaping it for JSON is a bug waiting to happen. -Compress keeps this to one line so
+    # the Node side can parse stdout exactly as it does for every other action.
+    Write-Output (ConvertTo-Json -Compress -Depth 6 -InputObject ([ordered]@{
+      ok = $true
+      action = 'space'
+      requested = $dpiRequested
+      applied = $dpiApplied
+      awareness = [Desktop]::AwarenessName()
+      awarenessCode = [Desktop]::Awareness()
+      systemDpi = [Desktop]::GetDpiForSystem()
+      deviceCapsDpi = [Desktop]::DeviceCapsDpi()
+      deviceCapsWidth = $capsW
+      deviceCapsHeight = $capsH
+      logicalX = $virtualX
+      logicalY = $virtualY
+      logicalWidth = $logicalW
+      logicalHeight = $logicalH
+      primaryWidth = [Desktop]::GetSystemMetrics(0)
+      primaryHeight = [Desktop]::GetSystemMetrics(1)
+      captureWidth = $captureW
+      captureHeight = $captureH
+      captureError = $captureError
+      monitors = $monitors
+    }))
   }
 
   'screenshot' {
@@ -446,9 +907,35 @@ switch ($Action) {
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
     $g.Dispose()
+
+    # An optional reference mark at the pointer's own position. CopyFromScreen never draws the cursor,
+    # and a synthetic one placed exactly where GetCursorPos says the pointer is turns "where did the
+    # click land" into a measurement: difference this capture against a clean one and the mark's offset
+    # from where it was put IS the pipeline's error. Calibration is the only caller.
+    $cursorDrawn = $false
+    $cursorHotspot = $null
+    if ($DrawCursor) {
+      $cursor = New-Object Desktop+POINT
+      if ([Desktop]::GetCursorPos([ref]$cursor)) {
+        $cursorDrawn = [Desktop]::CursorInto($bmp, $cursor.X, $cursor.Y, $x, $y)
+        $cursorHotspot = [Desktop]::CursorHotspot()
+      }
+    }
+
     $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
-    Write-Result @{ ok = $true; path = $Path; x = $x; y = $y; width = $w; height = $h; bytes = (Get-Item $Path).Length }
+    Write-Result @{
+      ok = $true
+      path = $Path
+      x = $x
+      y = $y
+      width = $w
+      height = $h
+      bytes = (Get-Item $Path).Length
+      drawCursor = [bool]$DrawCursor
+      cursorDrawn = $cursorDrawn
+      cursorHotspot = $cursorHotspot
+    }
   }
 
   'move' {
@@ -498,6 +985,24 @@ switch ($Action) {
 
   'windows' {
     Write-Output ('[' + ([string]::Join(',', [Desktop]::ListWindows())) + ']')
+  }
+
+  'shell' {
+    # The tray, as geometry. Class names are the point: the taskbar, the notification area, the
+    # hidden-icons flyout and an open popup menu all have empty titles, so a title-based window list
+    # cannot tell them apart -- and the tray's own children (the chevron, the pinned-icons toolbar,
+    # the clock) are not top-level windows at all.
+    #
+    # The awareness is spliced in beside the measurement rather than assumed, because it decides what
+    # the rectangles MEAN: an aware helper reports physical pixels, an unaware one reports the scaled
+    # desktop, and the two differ by the display's scale factor.
+    $report = [Desktop]::TrayReport() | ConvertFrom-Json
+    $out = [ordered]@{ ok = $true }
+    foreach ($property in $report.PSObject.Properties) { $out[$property.Name] = $property.Value }
+    $out['requested'] = $dpiRequested
+    $out['applied'] = $dpiApplied
+    $out['awareness'] = [Desktop]::AwarenessName()
+    Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject $out)
   }
 
   'focus' {
