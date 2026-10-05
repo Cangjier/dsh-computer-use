@@ -1,15 +1,29 @@
 /**
- * Reading text — and where it sits — off a screenshot, with the recogniser Windows already has.
+ * Reading text — and where it sits — off a screenshot, with two recognisers behind one contract.
  *
- * This plugin deliberately ships **one** OCR path: `Windows.Media.Ocr`, reached through
- * `src/bin/ocr.ps1`, because that is the engine an automation loop actually wants. It needs
- * nothing installed, it answers a full screen in about 140–200 ms, and it returns a bounding box
- * per line, which is what turns "the button says 开始演示" into a coordinate to click. A heavier
- * offline engine reads small mixed-script text better and takes about nine times as long; that
- * trade belongs to whoever is reading documents, not to whoever is driving a window, so it is not
- * part of this plugin.
+ * Two engines answer here, and the order between them is the point:
  *
- * Two hard-won details live in the PowerShell wrapper and are worth knowing from here:
+ *   1. **The shared offline engine** (`~/.dsh-plugins/ocr`, installed by `dsh-ocr`, driven by
+ *      `ocr-engine.mjs`). PP-OCRv4 through ONNX Runtime: it reads small mixed-script text correctly,
+ *      which is what makes it worth a persistent process and a third of a second of model loading.
+ *   2. **`Windows.Media.Ocr`**, through `src/bin/ocr.ps1`. It needs nothing installed and answers a
+ *      full screen in about 140–200 ms, and it is what a machine without the shared engine gets.
+ *
+ * The engine is tried first *because it is already on this machine*. The header here used to argue
+ * that a heavier offline engine's trade belongs to whoever is reading documents rather than to
+ * whoever is driving a window, and that reasoning was sound about the trade and wrong about the
+ * situation: the 44 MB tree is installed next door and shared, so the choice is not "fast or
+ * accurate" but "use the engine that is already there". Measured on this screen, Windows read
+ * `TypeScript` as `TvoeScriDt`; the engine reads it correctly, and a misread label is a click in the
+ * wrong place — the one failure this plugin exists to avoid.
+ *
+ * What does **not** change between them is the coordinate rule, and it is the rule that matters:
+ * a line's `x/y/width/height` are always in the pixels of the file the caller named. The engine is
+ * handed the file unchanged, and the Windows wrapper undoes its own internal crop and upscale, so
+ * both answer in the same space and a caller never has to know which one answered before using a
+ * coordinate.
+ *
+ * Two hard-won details live in the Windows wrapper and are worth knowing from here:
  *
  *   1. **Coordinates come back in the ORIGINAL image's space.** The script crops and upscales
  *      internally, then divides the engine's boxes back down and adds the crop offset. Getting
@@ -17,21 +31,56 @@
  *   2. **A line's box spans all of its words.** WinRT splits CJK text into one word per glyph, so
  *      a box taken from the first word is one character wide and its centre misses the control.
  *
- * The text itself is a locator and a hint, not ground truth: on a real screen, `TypeScript` came
- * back as `TvoeScriDt` at small sizes.
+ * The text itself is a locator and a hint, not ground truth at very small sizes — which is why
+ * `read` reports the engine that answered, and why a caller that needs certainty reads back.
  *
  * @module computer-use/core/ocr
  */
 import { spawn } from 'node:child_process'
 import { existsSync, openSync, readSync, closeSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { SHARED_OCR_DIR } from './home.mjs'
+import {
+  OcrEngineError,
+  closeEngine as closeEngineInternal,
+  engineStatus,
+  findEngine,
+  recogniseWithEngine,
+  resolveLanguage as resolveEngineLanguage,
+} from './ocr-engine.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = resolve(HERE, '..', '..')
 
 /** The WinRT wrapper this module drives. */
 export const OCR_SCRIPT = resolve(PLUGIN_ROOT, 'src', 'bin', 'ocr.ps1')
+
+/**
+ * This plugin's own `vendor/ocr`, the layout that existed before the shared home.
+ *
+ * The offline engine is installed by `dsh-ocr`, into `~/.dsh-plugins/ocr` — one 44 MB copy per
+ * user, shared with this plugin. A copy left here by an older layout is still found.
+ */
+export const LEGACY_OCR_DIR = resolve(PLUGIN_ROOT, 'vendor', 'ocr')
+
+/** Engine executables this plugin recognises, so a status report can name what it found. */
+export const OFFLINE_ENGINE_EXECUTABLES = ['RapidOCR-json.exe', 'RapidOCR_json.exe', 'PaddleOCR-json.exe', 'PaddleOCR_json.exe']
+
+/**
+ * Find an offline OCR engine, in the shared home first and this checkout second.
+ *
+ * A thin alias for {@link findEngine} in `ocr-engine.mjs`, kept because it is the name the rest of
+ * this plugin and its tests already use. The search itself lives with the client that speaks the
+ * engine's protocol, so there is one answer to "where is the engine" rather than two.
+ *
+ * @returns {{path: string, directory: string, source: string}|null} the engine, or null.
+ */
+export function findOfflineEngine() {
+  const layout = findEngine([join(LEGACY_OCR_DIR, 'rapidocr-json'), join(LEGACY_OCR_DIR, 'paddleocr-ppocrv5')])
+  if (layout === null) return null
+  return { path: layout.executable, directory: layout.directory, source: layout.source }
+}
 
 /**
  * Long side `scale: "auto"` aims for, in pixels.
@@ -327,16 +376,121 @@ export async function recogniseViaWinRT(imagePath, options = {}) {
 }
 
 /**
- * Read text off an image.
+ * Read text off an image with the shared offline engine.
  *
- * One engine exists here, so this is `recogniseViaWinRT` under the name callers use. The name is
- * kept because it is the seam a second engine would slot into, and because it is what the
- * automation layer calls.
+ * The engine is given the file unchanged, so every box it returns is already in the caller's own
+ * pixel space — there is no crop to undo and no upscale to divide out, and that is deliberate. The
+ * Windows wrapper does its own prepare step internally and corrects for it; keeping both engines'
+ * corrections inside their own adapters is what lets a caller use a coordinate without asking which
+ * one answered.
  *
  * @param {string} imagePath - the image.
- * @param {object} [options] - `{ region, scale, language, timeoutMs }`.
- * @returns {Promise<object>} as {@link recogniseViaWinRT}.
+ * @param {object} [options] - `{ language, maxSideLen, timeoutMs, minScore }`.
+ * @returns {Promise<object>} the result, shaped exactly as {@link recogniseViaWinRT}'s.
+ * @throws {OcrEngineError} when no engine is installed, or it fails.
+ */
+export async function recogniseViaEngine(imagePath, options = {}) {
+  if (!existsSync(imagePath)) throw new OcrError(`OCR 的输入图片不存在：${imagePath}`)
+  const layout = findEngine([join(LEGACY_OCR_DIR, 'rapidocr-json'), join(LEGACY_OCR_DIR, 'paddleocr-ppocrv5')])
+  if (layout === null) {
+    throw new OcrEngineError(
+      `没有找到共享 OCR 引擎（找过 ${SHARED_OCR_DIR} 与 ${LEGACY_OCR_DIR}）。` +
+        '它由 dsh-ocr 安装：text_setup {action:"install"}。没有引擎时会自动退到 Windows 自带识别器。',
+    )
+  }
+
+  const result = await recogniseWithEngine(layout, resolve(imagePath), {
+    language: resolveEngineLanguage(options.language),
+    maxSideLen: options.maxSideLen,
+    threads: options.threads,
+    timeoutMs: options.timeoutMs,
+    minScore: options.minScore,
+  })
+
+  return {
+    engine: 'rapidocr',
+    source: layout.source,
+    language: options.language ?? null,
+    elapsedMs: result.elapsedMs,
+    code: result.code,
+    reused: result.reused,
+    executable: layout.executable,
+    lines: result.lines,
+    text: result.text,
+    dropped: result.dropped,
+  }
+}
+
+/**
+ * Read text off an image, choosing an engine.
+ *
+ * `engine` is `auto` (the shared engine, falling back to Windows), `local` (the shared engine only,
+ * failing loudly when it is absent) or `winrt` (Windows only). The fallback is reported rather than
+ * silent: a caller that gets the weaker reading is told so through `engine` and `fault`, because a
+ * misread label is a click in the wrong place and the caller is the only one who can decide whether
+ * that matters for what it is about to do.
+ *
+ * @param {string} imagePath - the image.
+ * @param {object} [options] - `{ region, scale, language, engine, timeoutMs, minScore, maxSideLen }`.
+ * @returns {Promise<object>} `{ region, scale, language, engine, source, lines, text, elapsedMs, fault }`.
+ *   `fault` is present, with a reason, when the fallback was used.
+ * @throws {OcrError} when neither engine can read the image, or `engine: "local"` was asked for.
  */
 export async function recogniseImage(imagePath, options = {}) {
-  return recogniseViaWinRT(imagePath, options)
+  const engine = options.engine ?? 'auto'
+
+  if (engine === 'winrt') {
+    const result = await recogniseViaWinRT(imagePath, options)
+    return { ...result, region: options.region ?? null, scale: options.scale ?? 'auto', fault: null }
+  }
+  if (engine === 'local') {
+    const result = await recogniseViaEngine(imagePath, options)
+    return { ...result, region: options.region ?? null, scale: options.scale ?? 'auto', fault: null }
+  }
+  if (engine !== 'auto') {
+    throw new OcrError(`engine 只能是 auto、local 或 winrt，收到 ${JSON.stringify(engine)}`)
+  }
+
+  try {
+    const result = await recogniseViaEngine(imagePath, options)
+    return { ...result, region: options.region ?? null, scale: options.scale ?? 'auto', fault: null }
+  } catch (error) {
+    // The fallback exists for a machine with no engine; an engine that IS installed and fails is a
+    // different situation, and swallowing its error would hide a broken install behind readings from
+    // a weaker recogniser. So the fallback happens, but the reason travels with the result.
+    const result = await recogniseViaWinRT(imagePath, options)
+    return {
+      ...result,
+      region: options.region ?? null,
+      scale: options.scale ?? 'auto',
+      fault: {
+        reason: error instanceof Error ? error.message : String(error),
+        kind: error instanceof OcrEngineError ? 'engine' : 'unknown',
+        note: '本次读数来自 Windows 自带识别器，小字与混排文本可能读错；坐标仍然可用，文字请当线索而不是结论。',
+      },
+    }
+  }
 }
+
+/**
+ * Report the shared offline engine without starting it, for a caller that wants to know which
+ * recogniser will answer before it asks a question.
+ * @param {string[]} [directories] - extra package directories to look in.
+ * @returns {object} the engine report.
+ */
+export function ocrEngineStatus(directories) {
+  return engineStatus(directories)
+}
+
+/**
+ * Stop the shared engine if this process started one.
+ *
+ * Exported because the engine is a child process with an idle timer: a caller that knows the session is
+ * over should not have to wait for the timer, and a test that started one must not leave it behind.
+ * @returns {void}
+ */
+export function closeEngine() {
+  closeEngineInternal()
+}
+
+export { OcrEngineError, findEngine, resolveEngineLanguage as resolveLanguage }
