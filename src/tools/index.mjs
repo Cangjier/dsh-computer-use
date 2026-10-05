@@ -26,6 +26,10 @@ import { createMouseTool } from './mouse.mjs'
 import { createMouseActions } from './mouse-actions.mjs'
 import { createKeyboardTool } from './keyboard.mjs'
 import { createKeyboardActions } from './keyboard-actions.mjs'
+import { createTrayTool } from './tray.mjs'
+import { createTrayActions } from './tray-actions.mjs'
+import { createScriptTool } from './script.mjs'
+import { createScriptActions } from './script-actions.mjs'
 
 /** Every tool name this plugin registers, in the order the surface presents them. */
 export const TOOL_NAMES = [...TOOL_ORDER]
@@ -38,7 +42,9 @@ export const TOOL_NAMES = [...TOOL_ORDER]
  * desktop is never reachable except through an action.
  *
  * `computer_guide` is built last and handed a thunk, because it is itself one of the tools it
- * documents: at construction time the list is incomplete, at call time it is not.
+ * documents: at construction time the list is incomplete, at call time it is not. `computer_script`
+ * is handed the same thunk for a stronger reason: the dispatcher a script calls through *is* this
+ * list, so a script can reach every tool that exists and nothing that does not.
  *
  * @param {object} config - normalized plugin config.
  * @param {object} logger - the host plugin's logger.
@@ -52,7 +58,9 @@ export function toolDefinitions(config, logger) {
     createLocateTool(createLocateActions(config, logger)),
     createMouseTool(createMouseActions(config, logger)),
     createKeyboardTool(createKeyboardActions(config, logger)),
+    createTrayTool(createTrayActions(config, logger)),
   ]
+  definitions.push(createScriptTool(createScriptActions(config, logger, () => definitions)))
   definitions.push(createGuideTool(() => definitions))
 
   const rank = (definition) => {

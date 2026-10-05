@@ -8,11 +8,12 @@
  * @module computer-use/tools/screen
  */
 import { CWD_PROPERTY, defineFamilyTool } from './shared.mjs'
+import { APPEARANCE_KINDS } from '../core/vision.mjs'
 
 export const SCREEN_TOOL_NAME = 'computer_screen'
 
 /** Every action this family exposes, in dispatch order. */
-export const SCREEN_ACTIONS = ['screenshot', 'cursor', 'size']
+export const SCREEN_ACTIONS = ['screenshot', 'cursor', 'size', 'structure']
 
 export function createScreenTool(actions) {
   return defineFamilyTool({
@@ -36,6 +37,61 @@ export function createScreenTool(actions) {
           'screenshot: capture only this screen rectangle, as "x,y,width,height" or {x,y,width,height}. Mutually exclusive with "handle".',
       },
       cwd: CWD_PROPERTY,
+      text: {
+        type: 'boolean',
+        description:
+          'structure: read the text on the picture with the shared OCR engine. Default true; false skips the OCR pass and reports regions and detections only.',
+      },
+      regions: {
+        type: 'boolean',
+        description:
+          'structure: segment the picture into flat rectangles. Default true; false reports text and detections only, which is faster.',
+      },
+      detect: {
+        type: 'boolean',
+        description:
+          'structure: run the shared YOLOv8n detector when a model and the ONNX runtime are installed. Default true; it has no effect when they are not, and the reason is reported in notes.',
+      },
+      minScore: {
+        type: 'number',
+        description: 'structure: detector confidence floor, 0..1. Default 0.3.',
+      },
+      templates: {
+        type: 'array',
+        items: {
+          type: ['string', 'object'],
+          additionalProperties: true,
+        },
+        description:
+          'structure: pictures to find in the capture, as file paths or {path, name, minScore, scale, maxMatches}. Each match comes back as an element of kind "image" with its box, center and pointer coordinates. Use it to locate an icon or a button that has no text to match.',
+      },
+      needles: {
+        type: ['string', 'array'],
+        items: { type: 'string' },
+        description:
+          'structure: keep only the text lines containing one of these, so OCR answers a question instead of listing the screen. Everything read still feeds nearbyText.',
+      },
+      objects: {
+        type: ['string', 'array'],
+        items: { type: 'string' },
+        description:
+          'structure: keep only the detector boxes of these COCO classes, for example "person". Without it every class the model finds is returned.',
+      },
+      appearance: {
+        type: ['string', 'array'],
+        items: { type: 'string', enum: [...APPEARANCE_KINDS] },
+        description:
+          'structure: keep only the segmented rectangles of these appearance classes. "text" means full of glyph-like edges, not that it carries a string.',
+      },
+      maxElements: {
+        type: 'number',
+        description: 'structure: cap on the returned element list. Default 400.',
+      },
+      verified: {
+        type: 'boolean',
+        description:
+          'structure: use the coordinate space measured by computer_env {action:"calibrate"} when one has been measured this process. Default true; false forces the arithmetic mapping.',
+      },
     },
     handlers: actions,
   })

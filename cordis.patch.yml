@@ -38,3 +38,9 @@
           scale: auto
           # 单次识别超时（毫秒）。实测全屏约 140-200 ms
           timeoutMs: 30000
+
+        # 通知区域（computer_tray）。每个结论都是一次前后对比，所以每次调用留下的证据
+        # 比别处都多：一次悬停、一次菜单读写各留两张同区域截图。
+        tray:
+          # 证据目录。null = <projectRoot>/tmp/tray
+          scratchDir: null

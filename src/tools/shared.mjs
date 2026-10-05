@@ -47,7 +47,7 @@ export const TRANSPORT_PROPERTY = {
   type: 'string',
   enum: ['auto', ...INPUT_TRANSPORTS],
   description:
-    'Which input path to use. "auto" (default) tries them in the configured order — the virtual HID device first, then Win32 SendInput. Force one only to diagnose a specific path: SendInput is always available and needs no driver, but a target that ignores synthetic input will ignore it too.',
+    'Which input path to use. "auto" (default) tries Win32 SendInput first, then the virtual HID device — the device is last because reaching it costs a build, a driver installation and a reboot. Name the device explicitly for a target that ignores synthetic input, which is the only way it is reached.',
 }
 
 /**

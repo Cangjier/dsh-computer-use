@@ -19,6 +19,7 @@ export const GLOBAL_RULES = {
   divisionOfLabour: [
     'This plugin acts; you decide. It moves the pointer to a coordinate, types a string, reads text back. It never decides what to click, in what order, or whether the result is acceptable.',
     'Every action is one step on the real desktop. There is no "fill in the form" or "log in" action, and there never will be: a routine written into the plugin would encode exactly the judgement the user asked you for.',
+    'A routine YOU write belongs in computer_script, where it is your file, your name and your limits — and where reading it back is one call. That is the difference the plugin is built on: it ships no sequences, and it will run yours.',
     'Read what each step returned before choosing the next one. The returned values — where the pointer landed, which window was in front, which transport ran — are the evidence the next decision is made from.',
   ],
   realInput: [
@@ -38,6 +39,7 @@ export const GLOBAL_RULES = {
   ],
   refusal: [
     'click_text does not click when the label is not found: no nearest match, no fallback coordinate, no click through a covering window.',
+    'click_image follows the same rule for pictures: a template whose best score is under the floor produces clicked:false and a reason, never a click on whatever looked closest.',
     'click with a handle refuses when the foreground window is not the target, and refuses when the point belongs to another window — a covered but visible target is caught this way.',
     'A negative pointer canary removes the virtual keyboard from the automatic order, and asking for it by name then fails loudly rather than typing into nothing.',
     'focus reports whether the window actually came forward. When it did not, the next keystroke would have gone elsewhere, so the answer is meant to be read rather than assumed.',
@@ -51,7 +53,8 @@ export const GLOBAL_RULES = {
   ],
   transports: [
     'Three input paths exist. virtualmouse and virtualkbd are a real HID device created by this plugin\'s own driver, so nothing above the HID layer can treat their input as synthetic. sendinput is the Win32 API: dependable, needs no installation, and exactly what a hardened target may ignore. There is no filter-driver path: it was removed because it added an installation, a reboot and a silent keyboard failure for nothing the HID device did not already do better.',
-    'The order tried is virtualmouse → sendinput for the pointer, and virtualkbd → sendinput for the keyboard. A caller can force one path with "transport", which is a diagnostic move rather than an optimisation.',
+    'The order tried is sendinput → virtualmouse for the pointer, and sendinput → virtualkbd for the keyboard. The device is deliberately LAST rather than first: it is the better transport, but it is the expensive one to reach — a compiled client, an installed driver, test signing left on, and a reboot — while SendInput is simply part of Windows. So the device is used when a caller names it, which is what a caller who knows the target ignores synthetic input should do.',
+    'A named transport is the only way to reach the device from the automatic order, since SendInput does not fail loudly enough to fall through. That is the intended trade: pay for the driver when the target demands it, not on every call.',
     'Chinese text only types through sendinput: the virtual HID client\'s type is an ASCII key table that fails loudly on an unmapped character. The report says which path actually ran.',
     'The device paths need a locally built client (components/vhfkey/out/vhfctl.exe) and an installed driver; without them the plugin falls back to sendinput and most applications still work. The two halves have different lifetimes: the client is a build product that .gitignore excludes, so any working-tree cleanup deletes it, while the driver stays installed and running. When only the client is gone the transports report says exactly that, and the repair is `powershell -File components/vhfkey/build-client.ps1` — no WDK, no driver reinstall, no reboot.',
     'Building and installing the driver is deliberately outside these tools: it needs an administrator, it changes the boot configuration for test signing, and it needs a restart. The exact commands live in computer_env {action:"transports"}, which matches them to this machine\'s actual state, and in docs/驱动方案-重启后恢复清单.md.',
@@ -60,7 +63,14 @@ export const GLOBAL_RULES = {
     'Text matching ignores case and the spaces a recogniser inserts between CJK glyphs, so `音 频` matches `音频`. Neither is a reason to retry with different text.',
     'The recogniser is a locator, not an oracle: on a real screen it read `TypeScript` as `TvoeScriDt` and `执行` as `执 彳 亍`. Large labels are reliable; small mixed-script text is not.',
     'No confidence score is reported by the Windows recogniser, so a match cannot be filtered by how sure it was. A small region read at a larger scale is the way to make small text readable.',
-    'Each find or read call takes a fresh capture: the answer describes the screen at that instant. Between the capture and the click the screen can change, which is why the click carries a handle and re-checks the foreground.',
+    'Picture matching is the other channel: image and click_image compare a template file against the capture and report where it matched, with a score from 0 to 1. The best template is a crop of a capture at the same display scale — that scores 1.000 at its own position.',
+    'The picture score is the correlation after brightness and contrast are removed, so a tinted, hovered or greyed-out icon still matches its normal twin exactly; a resized one scores around 0.86–0.88, and unrelated icons stay below 0.8 in the great majority of cases. The floor is 0.85 and the best score seen is always reported, even when below it.',
+    'A miss on pictures is a number, not a verdict: around 0.6–0.85 the shape is there but rendered differently — try imageScale:"auto"; near 0.5 it is not on this screen. Lowering minScore until something matches is how a click lands on the wrong icon.',
+    'A template whose visible pixels are all one shade has nothing to correlate and is refused rather than matched. Flat blocks are a job for region segmentation.',
+    'Structure runs four channels over one capture — OCR text, segmented regions, YOLO objects and the caller\'s templates — and each of the first three can be narrowed by a query: needles keeps matching text lines, objects keeps named COCO classes, appearance keeps named appearance classes. A filter makes the answer smaller, never the call cheaper, and each channel reports what it read against what it kept.',
+    'nearbyText is the cross-channel line: every element carries the words written inside it. It is computed from everything that was READ, not from what the filters kept, so narrowing the element list never removes the evidence about a rectangle — asking for one label must not hide the others on the same button.',
+    'The channels report; they do not vote. Nothing re-ranks a template match because a label was or was not on it, and no element is the average of two sources. Agreement between channels is evidence for the caller to read, not a decision the plugin makes.',
+    'Each find, read or image call takes a fresh capture: the answer describes the screen at that instant. Between the capture and the click the screen can change, which is why the click carries a handle and re-checks the foreground.',
   ],
   cost: [
     'Every action spawns at least one PowerShell process, which is the real cost: tens of milliseconds for a read of the pointer or a key, a few hundred for a click with its guards, and roughly 150–300 ms for a capture plus the file write.',
@@ -71,6 +81,8 @@ export const GLOBAL_RULES = {
   verification: [
     'To confirm what is on screen: computer_locate {action:"read"} for text with boxes, or computer_screen {action:"screenshot"} when the picture itself is the answer.',
     'To confirm a click landed: the click result already carries where the pointer arrived, which window owned the point and which window was in front. Follow it with a capture only when the application\'s reaction matters.',
+    'To confirm a picture match: the "marked" PNG has the matches outlined on the capture it was found in, best match in red. Look at it whenever a score came out lower than you expected.',
+    'To confirm a match is the control you meant: context:true puts the words written on it into nearbyText, and computer_screen {action:"structure"} carries the same annotation on every element it returns. It is a second channel reporting, not a verdict.',
     'To confirm typing landed: read the field back with read on its region. This plugin has no clipboard access, so the "select all and copy" trick is not available to it — the shell can do that if it is needed.',
     'To confirm that focus moved: computer_window {action:"foreground"}, or the "focused" field that focus itself returns.',
     'To confirm that a device works at all: computer_env {action:"verify_pointer"}, remembering that it moves the pointer.',
@@ -79,7 +91,7 @@ export const GLOBAL_RULES = {
     'Windows only: the helpers are PowerShell driving Win32, and there is no macOS or Linux path.',
     'No clipboard, no UI Automation, no accessibility tree, no window-message posting. It drives the desktop the way a person does, which is why it works on applications that ignore synthetic input and why it cannot read a control\'s value directly.',
     'No drag: press and release are not exposed, so a drag is not reachable through these tools yet.',
-    'No routines, no macros, no transactions: each call is one step, and undoing a sequence is not something the plugin can do.',
+    'No routines shipped with the plugin, and no macro recorder: each tool call is one step. Sequences you have worked out live in computer_script as files you write, read and run — the plugin provides the library and the executor, never the sequence.',
     'Not a screen recorder and not a media tool: it captures still images and reads text. Anything to do with video production belongs to the video-factory plugin.',
   ],
   troubleshooting: [
@@ -88,6 +100,9 @@ export const GLOBAL_RULES = {
     'The text went to the wrong window → no handle was given to type, or focus was taken away afterwards. Read computer_window {action:"foreground"} before typing.',
     'Chinese text did not appear, or only part of it → the device transports only carry ASCII. The action falls through to SendInput; if the text still does not appear, the target is ignoring synthetic input entirely.',
     'The label cannot be found → the recogniser, not the label: read the region first, or capture it and look at the image. A smaller region at a larger scale reads better than a full screen.',
+    'The label is found but the control has none, or the icon is the only thing that identifies it → the picture channel: make a template from a capture of this screen and use image / click_image.',
+    'The picture cannot be found, or the score is 0.6–0.85 → it is drawn at another size, theme or state: retry with imageScale:"auto" and a template cut from this same screen. A score near 0.5 means it is not there.',
+    'A structure filter returned an empty list → read the channel summary: "kept: 0" against a non-zero total is the filter, and the note names what was read. An empty channel and a filter that matched nothing are different facts, and confusing them sends you looking for a bug that is not there.',
     'A window will not come to the front → focus reports focused:false. Some windows refuse, and some put themselves back; act immediately after focusing rather than long afterwards.',
     'Nothing works on a target that ignores input → try "transport":"sendinput" to confirm the plugin is reaching the window at all, then the virtual HID device is the answer, and it must be built and installed first.',
     'The coordinates are off by a constant amount → the content offset, or display scaling above 100%. Calibrate, and prefer finding the label by text over remembering a coordinate.',
@@ -116,6 +131,51 @@ export const PLAYBOOKS = {
     pitfalls: [
       'The matched line is text, not necessarily a button: a label beside a control matches too. Confirm the effect rather than the click.',
       'Without a handle the click has no foreground check and no ownership check — a click sent while another window is in front goes to that other window.',
+    ],
+  },
+
+  'find-and-click-an-icon': {
+    title: 'Click a control that has no usable text',
+    goal: 'An icon, toolbar button or canvas widget is clicked, from a picture of it rather than from a coordinate, and the click is confirmed.',
+    when: 'The target is a picture: a toolbar glyph, a logo, a checkbox drawn in a canvas, or a control whose label is an image or is unreadable at this size.',
+    steps: [
+      'computer_window {action:"find", title:"…"} then {action:"focus", handle} — the same first step as for a label: a capture behind another window can be taken but not clicked.',
+      'Make the template: computer_screen {action:"screenshot", handle, path:"tmp/icons/save.png"}, then cut the control out of it with the shell or an image tool. A crop of a capture on this same screen is the best template there is — it scores 1.000 against itself.',
+      'computer_locate {action:"image", template:"tmp/icons/save.png", handle} — look first, without clicking. Read "matches", the score, and the marked PNG: a match you have looked at is worth ten you have assumed.',
+      'computer_locate {action:"image", template:"tmp/icons/save.png", handle, context:true} — the same call with the other channel on the same pixels: each match comes back with the text written inside it as nearbyText. This is what settles a score in the ambiguous band, because "0.87 and the label 保存 is on it" is a different fact from "0.87".',
+      'computer_locate {action:"click_image", template:"tmp/icons/save.png", handle} — click it. It refuses when the picture is not on screen, so a miss costs nothing.',
+      'computer_locate {action:"read", handle} or computer_screen {action:"screenshot", handle} — confirm the application reacted. The click only proves the pointer arrived.',
+      'When the picture is not found: read "best". 0.6–0.85 means the shape is there but rendered differently — retry with imageScale:"auto", or crop the template from this screen instead of reusing one from elsewhere. Near 0.5 it is genuinely not on this screen, and the next step is computer_screen {action:"structure"} to see what is.',
+    ],
+    pitfalls: [
+      'A template carries whatever was around the control when it was cut: crop tightly, or the match will be found on the background rather than on the icon, and the click will go to the centre of the crop.',
+      'Identical icons in a list produce one match each, best first. Choosing between them is the caller\'s decision, and an index names one — picking index 0 without reading the list is how the wrong row gets clicked.',
+      'A score of 1.000 means the pixels match, not that the control is the one you meant: two themes, two sizes or two similar glyphs can each match something. nearbyText is the cheap second opinion, and it is still only an opinion.',
+      'Picture matching is blind to what a control does. It cannot tell an enabled button from a disabled one if they are drawn the same, and no amount of score will.',
+      'A structure call narrowed by needles, objects or appearance costs exactly what the unnarrowed call costs: the work is done before the filter, so a filter is a way to get a smaller answer, never a cheaper one.',
+    ],
+  },
+
+  'solidify-a-scenario-into-a-script': {
+    title: 'Turn a sequence that works into a script',
+    goal: 'A sequence that took several tries to get right runs again in one call, with the same guards and the same evidence it had the first time.',
+    when: 'The same multi-step job has been done by hand twice, or is about to be.',
+    steps: [
+      'computer_script {action:"guide"} — read it once. The file shape, the whole API a script is handed, the limits and a worked example are there, and the API table is generated from the live tools so it cannot be out of date.',
+      'Do the job once by hand, one tool call at a time, and keep the answers. The steps that worked and the checks that caught something are the script.',
+      'computer_script {action:"run", source:"…"} — run the draft without saving it. An inline run writes a dot-prefixed file, imports it and deletes it, so trying costs nothing and leaves nothing.',
+      'Fix and re-run until it works. An edited script is re-imported — the module cache is keyed on the file\'s timestamp — so a fix takes effect on the next run rather than on the next restart.',
+      'computer_script {action:"save", name:"…", source:"…"} — put it in the library, with a `meta` block describing it and naming the arguments it takes.',
+      'computer_script {action:"run", name:"…", args:{…}} — run it by name from then on. Every run returns the step log, the script\'s own logs and its return value.',
+      'computer_script {action:"list"} and {action:"read"} before running a script you did not write in this session: reading returns the source without executing it.',
+    ],
+    pitfalls: [
+      'One action is not a scenario. Wrapping click_text in a script adds a name to remember and nothing else.',
+      'A script is code in this process, with this process\'s privileges: no sandbox, and the library directory is a naming rule rather than a boundary. Read before running, and keep the top level of the file to `meta` and a function — importing a module runs its top level.',
+      'The limits are cooperative: 300 s and 200 steps by default, checked at every call. A script that only uses the API stops at the next boundary; a script that spins in its own loop cannot be stopped. Raise the limits per run when a scenario genuinely needs longer — the tray actions take tens of seconds each.',
+      'A script that clicks an icon needs the icon file. Name the template path in `args` rather than hard-coding one that only existed in the working directory where it was written.',
+      'A script cannot call computer_script, and `script` is not a namespace: nesting scripts would spend someone else\'s budget and someone else\'s deadline.',
+      'Saving over a name replaces it. There is no history in the library — if a version matters, save it under a second name.',
     ],
   },
 
@@ -201,6 +261,24 @@ export const PLAYBOOKS = {
       'Do not type a password into a window whose identity was not confirmed by title and by a fresh capture.',
       'Submitting is irreversible from here: the plugin cannot undo a form post. Confirm the fields first.',
       'A page that re-renders invalidates coordinates: find the label again rather than reusing a coordinate from before the re-render.',
+    ],
+  },
+
+  'use-a-tray-icon-menu': {
+    title: 'Reach a command that only lives on a tray icon',
+    goal: 'A command offered by an application\'s notification-area icon is chosen, having first been read.',
+    when: 'The window will not close, the application is background-only, or the user asks for a tray command by name.',
+    steps: [
+      'computer_tray {action:"area"} — where the tray is and, crucially, whether the icons are folded behind the chevron. Nothing is clicked.',
+      'computer_tray {action:"icons", name:"<application>"} — find the icon. A tray icon has no text, so it is found by hovering for a tooltip and, when there is none, by opening its menu: expect 20–30 seconds for a flyout of four icons.',
+      'computer_tray {action:"menu", name:"<application>"} or {action:"menu", x, y} — read the items before choosing. This leaves the menu open and modal to that application.',
+      'computer_tray {action:"invoke", name:"<application>", item:"<the item text>"} — choose it. An item that is not on the menu is refused, so read the failure\'s candidate list rather than retrying with a guess.',
+      'computer_tray {action:"dismiss"} — fold the hidden icons away again and press Escape, so the tray is left as it was found.',
+    ],
+    pitfalls: [
+      'The menu belongs to the application, so its items are that application\'s own commands and some of them quit it or disconnect it. Read the menu before choosing when the consequence is not obvious.',
+      'The hidden-icons flyout is light-dismiss: it closes when anything else takes activation, including the Escape that closes a menu read. If a later step cannot find the icon, re-run area and look at overflowOpen rather than assuming the icon moved.',
+      'A tray icon with no tooltip cannot be matched by name from its tooltip — its menu text is what identifies it, which is why a search for an application name may take a menu opening per icon.',
     ],
   },
 

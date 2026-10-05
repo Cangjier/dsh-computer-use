@@ -24,6 +24,7 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { INPUT_TRANSPORTS } from './src/core/automation.mjs'
+import { DEFAULT_SCRIPTS_DIR, SCRIPT_LIMITS } from './src/core/script.mjs'
 import { registerTools } from './src/tools/index.mjs'
 
 /** Stable Cordis plugin name. */
@@ -115,6 +116,8 @@ export function normalizeConfig(raw) {
   const config = raw ?? {}
   const input = config.input ?? {}
   const ocr = config.ocr ?? {}
+  const detector = config.detector ?? {}
+  const calibration = config.calibration ?? {}
   const projectRoot = optionalString(config, 'projectRoot', HERE, 'config.projectRoot')
   const screenshotDir = optionalString(config, 'screenshotDir', null, 'config.screenshotDir')
 
@@ -122,6 +125,11 @@ export function normalizeConfig(raw) {
   if (scale === undefined || scale === null) scale = 'auto'
   if (scale !== 'auto' && (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0)) {
     throw new TypeError('computer-use: config.ocr.scale must be "auto" or a positive number')
+  }
+
+  const minScore = detector.minScore
+  if (minScore !== undefined && minScore !== null && (typeof minScore !== 'number' || minScore < 0 || minScore > 1)) {
+    throw new TypeError('computer-use: config.detector.minScore must be a number in 0..1 or null')
   }
 
   return {
@@ -137,6 +145,39 @@ export function normalizeConfig(raw) {
       language: optionalString(ocr, 'language', DEFAULT_OCR_LANGUAGE, 'config.ocr.language'),
       scale,
       timeoutMs: optionalPositiveNumber(ocr, 'timeoutMs', DEFAULT_OCR_TIMEOUT_MS, 'config.ocr.timeoutMs'),
+    },
+    // The detector is read from the shared plugin home, so the only things worth configuring are how
+    // sure it has to be and which copy to use — never whether to download one, which is not this
+    // plugin's to do.
+    detector: {
+      minScore: minScore ?? null,
+      modelPath: optionalString(detector, 'modelPath', null, 'config.detector.modelPath'),
+      threads: optionalPositiveNumber(detector, 'threads', 1, 'config.detector.threads'),
+    },
+    // Calibration writes two screenshots per probe and moves the real pointer. Its scratch directory is
+    // configurable because a caller may want the evidence somewhere it can find it again.
+    calibration: {
+      scratchDir: optionalString(calibration, 'scratchDir', null, 'config.calibration.scratchDir'),
+    },
+    // The tray actions keep more evidence per call than anything else here — a before and an after for
+    // every hover and every menu — because each of their conclusions is a comparison and the pair is
+    // what makes it checkable. That is also why the directory is worth being able to move.
+    tray: {
+      scratchDir: optionalString(config.tray ?? {}, 'scratchDir', null, 'config.tray.scratchDir'),
+    },
+    vision: {
+      // Classifier thresholds, left null so `vision.mjs` supplies its own measured defaults rather than
+      // this module inventing a second set that can drift from them.
+      thresholds: config.vision?.thresholds ?? null,
+      minRegionPixels: optionalPositiveNumber(config.vision ?? {}, 'minRegionPixels', 64, 'config.vision.minRegionPixels'),
+    },
+    // Scripts are the caller's routines, so where they live is the caller's business: the shared plugin
+    // home by default (they survive a plugin update or a fresh clone), a project directory when a
+    // scenario belongs beside the code it drives.
+    scripts: {
+      dir: optionalString(config.scripts ?? {}, 'dir', DEFAULT_SCRIPTS_DIR, 'config.scripts.dir') ?? DEFAULT_SCRIPTS_DIR,
+      timeoutMs: optionalPositiveNumber(config.scripts ?? {}, 'timeoutMs', SCRIPT_LIMITS.timeoutMs, 'config.scripts.timeoutMs'),
+      maxSteps: optionalPositiveNumber(config.scripts ?? {}, 'maxSteps', SCRIPT_LIMITS.maxSteps, 'config.scripts.maxSteps'),
     },
   }
 }

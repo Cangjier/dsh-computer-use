@@ -15,14 +15,91 @@ import {
   OCR_SCRIPT,
   TRANSPORT_PREFERENCE,
   VIRTUAL_HID_CLIENT,
+  buildVirtualHidClient,
+  buildVirtualHidDriver,
+  cursor as readCursor,
   desktop,
+  screenshot as capture,
+  spaceReport,
   verifyVirtualHidInput,
   virtualHidDriverState,
   virtualHidRemedy,
   virtualKeyboardAvailable,
   virtualMouseAvailable,
 } from '../core/index.mjs'
+import { measureImageMapping, measureWindowCapture } from '../core/calibrate.mjs'
+import { buildPixelSpace, imageRectToPointer, imageToPointer, pointerToImage, sameDesktop } from '../core/space.mjs'
+import { ocrEngineStatus } from '../core/ocr.mjs'
+import { detectorState } from '../core/detector.mjs'
+import { windowByHandle } from '../core/automation.mjs'
 import { ComputerUseError } from './shared.mjs'
+
+/**
+ * The coordinate space measured by `calibrate`, for the rest of the process to use.
+ *
+ * Held here rather than in a config field because it is a measurement of the machine as it is right now,
+ * not a setting: the display it describes can change, and writing it into configuration would turn a
+ * measurement into an assumption that outlives what it measured.
+ *
+ * The record keeps the desktop it was measured against alongside the mapping, because that is the only way
+ * to tell later whether the measurement still applies. See {@link readMeasuredSpace}.
+ *
+ * @type {{space: object, desktopFingerprint: string|null, measuredAt: string, pointerSpace: string}|null}
+ */
+let measuredSpace = null
+
+/**
+ * The calibrated space, if this process has measured one and the desktop has not moved since.
+ *
+ * The desktop check is the point of returning a record rather than a bare mapping. A calibration is a
+ * measurement of one desktop at one scale; if the scale changes — the user drags a window to a monitor with
+ * different scaling, a scaling change is applied, a remote session resizes — every coordinate in that
+ * mapping means something different. Handing it back anyway is worse than having no calibration, because
+ * the coordinates look measured and are wrong.
+ *
+ * `currentSpace` is optional so a caller that has not measured the desktop can still get the mapping, but a
+ * caller that passes it gets the check.
+ *
+ * @param {object} [currentSpace] - the desktop model measured just now, if the caller has one.
+ * @returns {{space: object, desktopFingerprint: string|null, measuredAt: string, pointerSpace: string, stale: boolean, changed: string[]}|null} the record, with `stale` set when the desktop moved.
+ */
+export function readMeasuredSpace(currentSpace) {
+  if (measuredSpace === null) return null
+  if (currentSpace === undefined || currentSpace === null) return { ...measuredSpace, stale: false, changed: [] }
+  const comparison = sameDesktop(
+    { desktopFingerprint: measuredSpace.desktopFingerprint, physical: measuredSpace.physical, logical: measuredSpace.logical, physicalScaleX: measuredSpace.scaleX, physicalScaleY: measuredSpace.scaleY },
+    currentSpace,
+  )
+  return { ...measuredSpace, stale: !comparison.same, changed: comparison.changed }
+}
+
+/**
+ * Forget the calibrated space.
+ * @returns {void}
+ */
+export function clearMeasuredSpace() {
+  measuredSpace = null
+}
+
+/**
+ * Record a calibrated space together with the desktop it describes.
+ * @param {object} space - the coordinate space from a calibration.
+ * @param {object|null} desktop - the desktop model it was measured against.
+ * @returns {void}
+ */
+export function setMeasuredSpace(space, desktop) {
+  measuredSpace = {
+    space,
+    desktopFingerprint: desktop?.desktopFingerprint ?? null,
+    physical: desktop?.physical ?? null,
+    logical: desktop?.logical ?? null,
+    scaleX: desktop?.physicalScaleX ?? null,
+    scaleY: desktop?.physicalScaleY ?? null,
+    pointerSpace: space.pointerSpace,
+    measuredAt: new Date().toISOString(),
+  }
+}
+
 
 /** Turn any thrown value into a message worth showing a caller. */
 function message(error) {
@@ -195,11 +272,104 @@ export function createEnvActions(config, logger) {
     },
 
     /**
+     * Compile the user-mode client the device transports submit reports through.
+     *
+     * The device channel is the last resort in the automatic order and the most expensive to reach, so when a
+     * caller does reach for it the client may already be gone: it is a gitignored build product, and any
+     * working-tree cleanup deletes it while the installed driver keeps running. This is the action DSH calls
+     * to put it back, rather than being handed a shell command it may or may not be able to run.
+     *
+     * It needs no WDK, no administrator and no reboot. When the machine cannot build it, the gaps come back
+     * as data — which package is missing and what installs it — instead of as a compiler error naming a header
+     * the caller has no way to place.
+     *
+     * @param {{scope?: string, timeoutMs?: number}} args - `client` (default) or `driver`.
+     * @returns {Promise<object>} the build report, with `gaps` when the environment is short.
+     */
+    async build(args = {}) {
+      const scope = args.scope ?? 'client'
+      const timeoutMs = args.timeoutMs
+
+      // The client is attempted for either scope. It is the half that needs no WDK, and its preflight is also
+      // the only structured account of what this machine is missing — including the WDK, which it reports as a
+      // driver gap that does not block the client.
+      const client = await buildVirtualHidClient({ timeoutMs })
+
+      if (!client.ok) {
+        return {
+          ok: false,
+          scope,
+          reason: client.reason,
+          clientPresent: client.clientPresent,
+          built: null,
+          gaps: client.gaps,
+          driverGaps: client.driverGaps,
+          detail: client.detail,
+          next:
+            client.reason === 'environment'
+              ? '补齐上面的 gaps 后重跑本动作。这些是编译客户端的全部要求：不需要 WDK、不需要管理员、不需要重启。'
+              : '编译或链接失败（不是环境缺口）：detail 里是编译器与链接器的原始输出。',
+        }
+      }
+
+      if (scope !== 'driver') {
+        return {
+          ok: true,
+          scope: 'client',
+          reason: null,
+          clientPresent: true,
+          built: client.built,
+          gaps: [],
+          driverGaps: client.driverGaps,
+          driver: client.driver,
+          detail: client.detail,
+          next:
+            client.driver?.running === true
+              ? '客户端已重建，驱动也在运行：设备通道已经补齐。用 computer_env {action:"verify_pointer"} 证明输入真的到达。'
+              : '客户端已重建，但驱动没在运行，设备通道仍然不通。驱动的缺口见 driverGaps。',
+        }
+      }
+
+      // scope === 'driver'. The package additionally needs the WDK, and the WDK is the one thing that is
+      // genuinely expensive to be missing, so it is reported before a build is attempted rather than after.
+      if (client.driverGaps.length > 0) {
+        return {
+          ok: false,
+          scope: 'driver',
+          reason: 'environment',
+          clientPresent: true,
+          built: client.built,
+          gaps: client.driverGaps,
+          driverGaps: client.driverGaps,
+          detail: client.detail,
+          next:
+            '驱动包需要 WDK 才能编译，本机没有。客户端已经修好了，设备通道只差驱动：' +
+            '把 WDK 包放到 vendor/wdk/dl/wdk.nupkg 后重跑 scope:"driver"。',
+        }
+      }
+
+      const driver = await buildVirtualHidDriver({ timeoutMs })
+      return {
+        ok: driver.ok,
+        scope: 'driver',
+        reason: driver.ok ? null : 'compile-failed',
+        clientPresent: true,
+        built: client.built,
+        package: driver.package,
+        gaps: [],
+        driverGaps: [],
+        detail: driver.detail,
+        next: driver.ok
+          ? '驱动包已编译。安装它需要管理员权限、会改动测试签名并要求重启，因此不在本工具内：运行 clean-install.ps1 后重启。'
+          : '驱动编译失败：detail 里是原始输出。',
+      }
+    },
+
+    /**
      * The pointer canary: move the real pointer, read it back, put it back.
      * @returns {Promise<object>} the verdict, cached for this process.
      */
-    async verify_pointer() {
-      if (!existsSync(VIRTUAL_HID_CLIENT)) {
+    async verify_pointer() {      if (!existsSync(VIRTUAL_HID_CLIENT)) {
         // Nothing can be submitted without the client, so the canary cannot run — but the driver behind it may
         // well be up, and the repair that follows from that is a single compile rather than a driver install
         // and a reboot. Ask before prescribing.
@@ -222,5 +392,258 @@ export function createEnvActions(config, logger) {
         note: '本动作移动了真实指针（约屏宽 6% 后复位）。',
       }
     },
+
+    /**
+     * Which coordinate space this machine is in, with the measurements behind the answer.
+     *
+     * The question sounds like a setting and is not one. Windows gives every process its own view of the
+     * desktop, chosen by that process's DPI awareness, and every API answers in that view without saying
+     * so — so the same pointer reads (870,410) to an unaware process and (1088,513) to a per-monitor-aware
+     * one, and both are correct. Anything that converts a screenshot coordinate into a click coordinate
+     * has to know which view it is in, and the only way to know is to ask from inside it.
+     *
+     * @returns {Promise<object>} the space report, plus the derived model and what it implies.
+     */
+    async dpi() {
+      const raw = await spaceReport()
+      const space = buildPixelSpace({
+        awareness: raw.awareness,
+        physical: {
+          x: raw.logicalX ?? 0,
+          y: raw.logicalY ?? 0,
+          width: raw.deviceCapsWidth ?? raw.logicalWidth,
+          height: raw.deviceCapsHeight ?? raw.logicalHeight,
+        },
+        logical: {
+          x: raw.logicalX ?? 0,
+          y: raw.logicalY ?? 0,
+          width: raw.logicalWidth,
+          height: raw.logicalHeight,
+        },
+        systemDpi: raw.deviceCapsDpi ?? raw.systemDpi,
+        logicalDpi: 96,
+      })
+
+      const implications = []
+      if (!(Math.abs(space.physicalScaleX - 1) < 0.001 && Math.abs(space.physicalScaleY - 1) < 0.001)) {
+        implications.push(
+          `这块屏幕是 ${space.physicalScaleX}x 缩放的：截图最大 ${space.logical.width}x${space.logical.height}，` +
+            `实际 ${space.physical.width}x${space.physical.height}。图片上的坐标直接当点击坐标用会偏 ${Math.round((space.physicalScaleX - 1) * 100)}%。`,
+        )
+      } else {
+        implications.push('缩放为 1:1：截图坐标与点击坐标同尺度，图片上的点可以直接换算到屏幕。')
+      }
+      if (space.mixedScale) {
+        implications.push('多显示器缩放不一致：单一全局比例对这些屏幕只有一块是对的，跨屏坐标要按屏换算。')
+      }
+      if (space.pointerSpace === 'logical') {
+        implications.push('点击坐标要落在逻辑空间（DPI 未感知的那一套数），不是物理像素。')
+      } else {
+        implications.push('点击坐标落在物理像素空间（本进程是 DPI 感知的）。')
+      }
+
+      return {
+        action: 'dpi',
+        awareness: raw.awareness,
+        awarenessCode: raw.awarenessCode ?? null,
+        requested: raw.requested ?? 'default',
+        applied: raw.applied ?? null,
+        systemDpi: raw.systemDpi ?? null,
+        deviceCapsDpi: raw.deviceCapsDpi ?? null,
+        logical: { x: raw.logicalX ?? 0, y: raw.logicalY ?? 0, width: raw.logicalWidth, height: raw.logicalHeight },
+        physical: { width: raw.deviceCapsWidth, height: raw.deviceCapsHeight },
+        capture: { width: raw.captureWidth, height: raw.captureHeight, error: raw.captureError ?? null },
+        scale: { x: space.physicalScaleX, y: space.physicalScaleY },
+        pointerSpace: space.pointerSpace,
+        monitors: space.monitors,
+        mixedScale: space.mixedScale,
+        warnings: space.warnings,
+        implications,
+        cursor: { width: (await readCursor()).cursorWidth ?? null },
+        engines: {
+          ocr: (() => {
+            const status = ocrEngineStatus()
+            return { found: status.found, executable: status.layout?.executable ?? null, running: status.process?.running === true }
+          })(),
+          detector: (() => {
+            const status = detectorState(config)
+            return { available: status.available, missing: status.missing, model: status.model.path, reason: status.reason }
+          })(),
+        },
+        space,
+        note:
+          '本动作只读：它没有移动指针，也没有写文件（那次试截图写在临时目录并立刻删除）。' +
+          'available 与坐标都来自当前进程的视角，不是屏幕设置的复述。',
+      }
+    },
+
+    /**
+     * Measure where a screenshot's pixels really are, by drawing a reference cursor mark and finding it.
+     *
+     * Every conversion elsewhere in this plugin is arithmetic over sizes Windows reported, and arithmetic
+     * cannot see a capture path that resamples, a remote session that scales on its way to the client, or a
+     * helper whose DPI awareness differs from the one assumed. This action can, because it measures the
+     * whole pipeline at once: put a mark where the pointer is, capture, find the mark, and compare.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the measurement, and the space it produces.
+     */
+    async calibrate(args = {}) {
+      const raw = await spaceReport()
+      const space = buildPixelSpace({
+        awareness: raw.awareness,
+        physical: {
+          x: raw.logicalX ?? 0,
+          y: raw.logicalY ?? 0,
+          width: raw.deviceCapsWidth ?? raw.logicalWidth,
+          height: raw.deviceCapsHeight ?? raw.logicalHeight,
+        },
+        logical: {
+          x: raw.logicalX ?? 0,
+          y: raw.logicalY ?? 0,
+          width: raw.logicalWidth,
+          height: raw.logicalHeight,
+        },
+        systemDpi: raw.deviceCapsDpi ?? raw.systemDpi,
+        logicalDpi: 96,
+      })
+
+      const area = args.region !== undefined ? parseCalibrationArea(args.region) : null
+      const wantsWindow = args.capture === 'window' || args.handle !== undefined
+
+      if (wantsWindow) {
+        // A window capture has its own origin, and on this machine it is not the window's: the framework
+        // reports the harness at (40,20) and draws it somewhere else in the bitmap, so every coordinate
+        // derived from a window capture is off by that difference until it is measured. This is the
+        // measurement.
+        const handle = Number(args.handle)
+        if (!Number.isFinite(handle) || handle <= 0) {
+          throw new ComputerUseError('computer_env calibrate: capture:"window" 需要 "handle"（窗口句柄）。')
+        }
+        const target = await windowByHandle(handle)
+        if (target === null) throw new ComputerUseError(`computer_env calibrate: 找不到句柄为 ${handle} 的窗口。`)
+
+        const measured = await measureWindowCapture({
+          handle,
+          window: { x: target.x, y: target.y, width: target.width, height: target.height },
+          scratchDir: config.calibration?.scratchDir ?? undefined,
+          inset: Number.isFinite(args.inset) ? args.inset : undefined,
+          settleMs: Number.isFinite(args.settleMs) ? args.settleMs : undefined,
+          keepScreenshots: args.keepScreenshots === true,
+          move: (x, y) => desktop('move', { X: x, Y: y, Duration: 0.02 }),
+          cursor: () => readCursor(),
+          cursorMetrics: () => readCursor(),
+          capture: ({ path, drawCursor, handle: captureHandle }) =>
+            capture(path, drawCursor ? { handle: captureHandle, drawCursor: true } : { handle: captureHandle }),
+        })
+        const removed = measured.cleanup === null ? 0 : measured.cleanup()
+        const verdict = []
+        if (!measured.ok) verdict.push('有探针没测到：先看 errors 与 probes 里的 reason。')
+        if (Math.abs(measured.bitmapOrigin.x) > 2 || Math.abs(measured.bitmapOrigin.y) > 2) {
+          verdict.push(
+            `窗口位图的原点与窗口原点相差 (${measured.bitmapOrigin.x}, ${measured.bitmapOrigin.y}) px：` +
+              '用 computer_window 的 x/y 当截图原点，每个坐标都会偏这么多。',
+          )
+        } else {
+          verdict.push('窗口位图原点与窗口原点一致：窗口截图可以直接用 GetWindowRect 换算。')
+        }
+        if (measured.scale.x !== 1 || measured.scale.y !== 1) {
+          verdict.push(`位图被缩放了 ${measured.scale.x}x / ${measured.scale.y}y，图片距离要先乘这个比例。`)
+        }
+
+        return {
+          action: 'calibrate',
+          capture: 'window',
+          ...measured,
+          cleanup: undefined,
+          screenshotsRemoved: removed,
+          verdict,
+          note: '本动作移动了真实指针（每个探针一次，测完复位），并写了两张窗口截图，默认删除。',
+        }
+      }
+
+      const result = await measureImageMapping({
+        space,
+        area,
+        scratchDir: config.calibration?.scratchDir ?? undefined,
+        inset: Number.isFinite(args.inset) ? args.inset : undefined,
+        settleMs: Number.isFinite(args.settleMs) ? args.settleMs : undefined,
+        keepScreenshots: args.keepScreenshots === true,
+        verify: args.verify !== false,
+        move: (x, y) => desktop('move', { X: x, Y: y, Duration: 0.02 }),
+        cursor: () => readCursor(),
+        cursorMetrics: () => readCursor(),
+        capture: ({ path, drawCursor }) => (drawCursor ? capture(path, { drawCursor: true }) : capture(path)),
+      })
+
+      const removed = result.cleanup === null ? 0 : result.cleanup()
+      if (result.space !== null) {
+        // Recorded together with the desktop it was measured against, so a later call can tell whether the
+        // measurement still applies. A scale change between here and then makes every coordinate in it mean
+        // something else.
+        setMeasuredSpace(result.space, space)
+        logger.info(
+          `computer-use: 标定完成，残差 ${result.residualPx} px，比例 ${result.mapping.imagePerPointerX}x` +
+            `${result.mapping.imagePerPointerX === 1 ? '（1:1）' : ''}，${result.space.pointerSpace} 空间`,
+        )
+      } else {
+        logger.warn(`computer-use: 标定没有得到可用的坐标空间：${result.spaceError}`)
+      }
+
+      const verdict = []
+      if (!result.ok) {
+        verdict.push('有探针没测到：读数不完整，先看 errors 与 probes 里的 reason。')
+      }
+      if (result.residualPx !== null && result.residualPx > 3) {
+        verdict.push('残差偏大：换算出的点击坐标可信度下降，建议在静止画面重标。')
+      }
+      if (result.mapping.scale === 'assumed') {
+        verdict.push('只测到一个位置：只修正了平移，比例仍是假设的 1。')
+      }
+      if (Math.abs(result.mapping.imagePerPointerX - 1) < 0.002 && Math.abs(result.mapping.imagePerPointerY - 1) < 0.002) {
+        verdict.push('实测比例是 1:1：这台机器上截图坐标与点击坐标同尺度，图片上的点可以直接用。')
+      }
+      if (result.space !== null) {
+        verdict.push('已记录本次标定：computer_screen {action:"structure"} 在同样的截图尺寸下会直接用它。')
+      }
+
+      return {
+        action: 'calibrate',
+        ...result,
+        cleanup: undefined,
+        screenshotsRemoved: removed,
+        area: area ?? { x: space.logical.x, y: space.logical.y, width: space.logical.width, height: space.logical.height },
+        verdict,
+        inUse: measuredSpace !== null,
+        note:
+          '本动作移动了真实指针（每个探针一次，测完复位），并为每个探针写了两张截图，' +
+          '默认删除。keepScreenshots:true 会留下它们，供人看这次测量是怎么得出的。',
+      }
+    },
   }
+}
+
+/**
+ * Accept a calibration region as an object or as an `x,y,width,height` string.
+ * @param {object|string} value - the region.
+ * @returns {{x: number, y: number, width: number, height: number}} the rectangle.
+ * @throws {ComputerUseError} when the shape is wrong.
+ */
+function parseCalibrationArea(value) {
+  let area
+  if (typeof value === 'string') {
+    const parts = value.split(',').map((part) => Number(part.trim()))
+    if (parts.length !== 4 || parts.some((part) => !Number.isFinite(part))) {
+      throw new ComputerUseError(`computer_env calibrate: region 必须是 "x,y,width,height"，收到 ${JSON.stringify(value)}`)
+    }
+    area = { x: parts[0], y: parts[1], width: parts[2], height: parts[3] }
+  } else if (value !== null && typeof value === 'object') {
+    area = { x: Number(value.x ?? 0), y: Number(value.y ?? 0), width: Number(value.width), height: Number(value.height) }
+  } else {
+    throw new ComputerUseError(`computer_env calibrate: region 必须是对象或 "x,y,width,height" 字符串。`)
+  }
+  if (!(area.width > 0) || !(area.height > 0)) {
+    throw new ComputerUseError(`computer_env calibrate: region 的 width 与 height 必须为正数。`)
+  }
+  return { x: Math.round(area.x), y: Math.round(area.y), width: Math.round(area.width), height: Math.round(area.height) }
 }

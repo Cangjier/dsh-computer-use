@@ -38,6 +38,8 @@ export const TOOL_ORDER = [
   'computer_locate',
   'computer_mouse',
   'computer_keyboard',
+  'computer_tray',
+  'computer_script',
 ]
 
 /** Every tool, every action, with the detail the model needs to decide. */
@@ -158,12 +160,28 @@ export const REGISTRY = {
         cost: 'two or three PowerShell spawns plus one client probe each for the device transports; one more spawn when something is wrong, to ask the driver for its state.',
         gotchas: [
           'SendInput is always available: it needs no driver, and it is the path a hardened target may ignore. "Available" is therefore not the same as "will work here".',
+          'The device transports are tried LAST, and that is the intended order rather than a degradation: SendInput needs no build, no administrator and no reboot, while reaching the device costs a compiled client, an installed driver and a reboot. Name "virtualmouse" or "virtualkbd" explicitly to reach for the device, which is what a target known to ignore synthetic input requires — and since SendInput does not fail loudly, naming it is the only way it is ever reached.',
           'Once verify_pointer has returned a negative verdict, the virtual keyboard is dropped from the automatic order for the rest of the process, and asking for it by name fails loudly instead of typing into nothing.',
           'The install steps are computed from this machine rather than fixed. With the driver already installed and running, only the client is rebuilt: no WDK, no driver reinstall, no reboot. The driver is queried only when something is actually wrong, so a healthy machine pays no extra spawn.',
           'A missing client is the common fault, not a broken driver: the client is a 54 KB build product under components/vhfkey/out, and every working-tree cleanup deletes it.',
         ],
         example: { action: 'transports' },
         seeAlso: ['probe', 'verify_pointer'],
+      },
+      build: {
+        summary: 'compile the user-mode client the device transports submit reports through, and report the environment gaps when this machine cannot build it.',
+        use: 'when the device transport is needed but its client binary is missing. The client is a build product, so any working-tree cleanup deletes it while the installed driver keeps running — which leaves both device transports reporting unavailable for no reason the rest of this tool can see.',
+        required: [],
+        returns: '{ ok, scope, reason, clientPresent, built, package, gaps[{id,what,fix,looked}], driverGaps[], driver{installed,running,state}, detail, next }',
+        cost: 'one PowerShell spawn, plus about a second of compiling when the environment is complete. No input is injected and nothing outside the plugin is changed.',
+        gotchas: [
+          'It needs no WDK, no administrator and no reboot: the client links against the Windows SDK alone, and a driver that is already installed needs no rebuild.',
+          'A failure here is data, not an exception. The build script checks every requirement before compiling and reports what is missing as gap ids, so read gaps — each entry says what is absent, where it looked, and what installs it — rather than parsing detail.',
+          'scope:"driver" additionally compiles the driver package, which does need the WDK. Installing that package is deliberately not done here: it needs an administrator, changes the boot configuration for test signing, and ends in a reboot.',
+          'Building proves the client compiles and can open the driver interface. It does not prove input arrives, and an already-installed driver is not rebuilt by this action.',
+        ],
+        example: { action: 'build' },
+        seeAlso: ['transports', 'verify_pointer'],
       },
       verify_pointer: {
         summary: 'the pointer canary: move the real pointer a short distance, read the position back, put it back where it was, and report whether the device actually moves anything.',
@@ -179,15 +197,53 @@ export const REGISTRY = {
         example: { action: 'verify_pointer' },
         seeAlso: ['transports', 'computer_mouse'],
       },
+      dpi: {
+        summary:
+          'which coordinate space this machine is in: the helper process\'s DPI awareness, the desktop in both physical and logical pixels, the scale factor between them, and one real capture\'s size.',
+        use: 'before trusting any coordinate arithmetic on a display scaled above 100%, and whenever a screenshot and a click appear to disagree about a position.',
+        required: [],
+        returns:
+          '{ awareness, awarenessCode, systemDpi, deviceCapsDpi, logical{width,height}, physical{width,height}, capture{width,height}, scale{x,y}, pointerSpace, monitors[], mixedScale, warnings[], space{...} } — space is the same model the coordinate conversions use.',
+        cost: 'one PowerShell spawn, a few hundred milliseconds including one real capture that is deleted immediately.',
+        gotchas: [
+          'DPI awareness is a property of a process, not of the screen, so this is measured from inside the process that will do the clicking rather than derived from the display settings.',
+          'A DPI-unaware process is shown a smaller desktop and reports the pointer in it; that is not an error, it is why this action exists. On this machine the same pointer reads (870,410) unaware and (1088,513) per-monitor aware.',
+          'The scale is derived from measured sizes, not from the DPI numbers, because the sizes are what the pixels actually are and they include every effect along the way.',
+          'It reports mixedScale when the monitors disagree: on such a desktop one global scale is wrong somewhere, and coordinate conversions have to be per-monitor.',
+        ],
+        example: { action: 'dpi' },
+        seeAlso: ['calibrate', 'computer_screen'],
+      },
+      calibrate: {
+        summary:
+          'measure where a screenshot\'s pixels really are on the screen, by drawing a reference cursor mark at a known position, capturing it, and fitting the mapping from five measured correspondences.',
+        use: 'before aiming clicks from image coordinates when the arithmetic is not enough: a virtual display, a resampled capture, mixed monitor scaling, or any setup where an image coordinate and a click coordinate could differ by more than a pixel.',
+        risk:
+          'MOVES THE USER\'S POINTER several times across the screen, in a rectangle inset from the edges, and returns it to where it was. Each probe writes two screenshots of the desktop, and both are deleted unless keepScreenshots is set.',
+        required: [],
+        returns:
+          '{ ok, mapping{imagePerPointerX,imagePerPointerY,offsetX,offsetY,scale,samples}, residualPx, probes[], space, warnings[], errors[] } — space is a verified coordinate space usable directly by the conversions.',
+        cost: 'ten screenshots and five moves: about 6–15 seconds on this machine.',
+        gotchas: [
+          'It needs the capture to include the desktop it is measuring. CopyFromScreen does not draw the real cursor, so this action draws a reference mark at the pointer\'s own position instead — which is why it works, and why it cannot work on a capture path that bypasses this helper.',
+          'A residual above a few pixels means the mapping is not linear or the desktop was moving: read residualPx before trusting a converted coordinate, and re-run on a still screen if it is large.',
+          'One correspondence gives a translation only, and that case is reported as scale:"assumed" — never read it as a measured scale.',
+          'It measures the whole virtual desktop by default; pass a region to restrict the probes to the window that matters.',
+          'capture:"window" measures something different and equally necessary: a window capture\'s own bitmap origin. GetWindowRect and CopyFromScreen disagree about where a window is — measured here, a control Win32 reports at screen (72,241) is drawn about 60 px lower in the bitmap — so a coordinate read off a window capture must be corrected by the measured bitmap origin rather than by the window rectangle.',
+        ],
+        example: { action: 'calibrate' },
+        seeAlso: ['dpi', 'computer_screen'],
+      },
     },
   },
 
   computer_screen: {
     purpose:
-      'Looking at the screen without touching it: capture a region or a window as a PNG, read the pointer position, and read the display geometry. It is the observation half of the loop the caller runs — look, decide, act, look again.',
+      'Looking at the screen without touching it: capture a region or a window as a PNG, read the pointer position, read the display geometry, and turn a capture into structure. It is the observation half of the loop the caller runs — look, decide, act, look again.',
     use: [
       'before deciding where to click, and after acting, to confirm what happened',
       'when a page or a dialog has to be read as an image rather than as text',
+      'when the thing to be found is a picture rather than words: structure takes the pictures to look for and returns where they are',
     ],
     avoid: [
       'do not screenshot in a tight loop: each capture is a process spawn and a file write, and the caller has to look at the result anyway',
@@ -229,6 +285,28 @@ export const REGISTRY = {
         gotchas: ['The virtual desktop origin can be negative on a multi-monitor layout, so a coordinate is not automatically inside the primary display just because it is positive.'],
         example: { action: 'size' },
         seeAlso: ['screenshot', 'computer_window'],
+      },
+      structure: {
+        summary:
+          'capture, then turn the picture into structure: regions, text, detector objects and the caller\'s own template matches, each an element with a box, a click point and an optional filter that narrows it.',
+        use: 'to find something to act on when the caller does not already know a label — "where is the OK button", "what is on this dialog", "where is this icon" — and to get a click point that came from the current picture rather than a remembered coordinate. The filters are how one call answers a question instead of listing the screen.',
+        required: [],
+        returns:
+          '{ image{path,width,height}, space{...}, elements[{id,kind,source,box,center,pointer,boxPointer,text,textScore,appearance,region,detector,inside[],nearbyText[],detail}], counts, text{lineCount,needles,kept,engine,fault}, segmentation, detection{...,labels,detected,kept}, templates[], faults[], notes[] }',
+        cost: 'one capture, one OCR pass (about 0.3–3 s depending on the engine and the size) and about a second of detection when a YOLO model is installed; each template adds roughly 50–120 ms, or several times that when its scale is "auto". The filters make an answer smaller, not a call cheaper — the work is done either way. The screenshot stays on disk for the caller to look at.',
+        gotchas: [
+          'Elements carry both spaces deliberately: "box" and "center" are pixels of the PNG, "pointer" and "boxPointer" are what a click needs. On this machine those differ by a factor of 1.25, and using one where the other belongs is the mistake this action exists to make visible.',
+          'Four kinds of element, four reliabilities: "text" comes from OCR and is the reliable channel for anything with words on it; "region" is a flat area from the segmenter and is reliable about panels and empty space, not about text; "object" is a detector box and is loose about edges; "image" is a template the caller supplied and is as good as that template — its "score" is the correlation that found it.',
+          'The three filters are queries, not a smaller screen: needles keeps the text lines matching it, objects keeps detector boxes of the named COCO classes, appearance keeps segmented rectangles of the named appearance classes. Read the per-channel "kept" against its total — an empty element list from a filter that matched nothing is not the same fact as an empty channel, and the notes say which one happened.',
+          '"nearbyText" on every element is the words written inside it, from everything that was READ rather than from what the filters kept: asking for one label must not remove the other labels from the icon you are looking at. It reports; it does not re-rank or reject anything.',
+          'A window\'s client area usually comes back as one region with its content punched out — the region walk cannot cross a colour jump. Read "detail.excluded" to see how much of a region its rectangle actually covers.',
+          'Text and regions are reported as separate elements rather than merged, and "region" links them: merging would produce one rectangle with two sources of provenance and no way to tell which set the edges. Template matches are separate in the same way, with the template name and score in "detail".',
+          'A template that could not be read, or that has no contrast to correlate, is reported in "templates[].faults" against that one entry: an unusable icon in a list of five is a fact about the list, not a failed call.',
+          'The detector finds COCO objects — people, laptops, phones — not interface controls. There is no "button" class, and a detector box is never on its own a reason to click. A template match is a stronger reason, and still only a reason.',
+          'kind is appearance, not purpose: "text" means the rectangle is full of glyph-like edges, a control holding a label is still "text" if that is what its pixels are, and "image" means it matched a picture the caller handed in.',
+        ],
+        example: { action: 'structure', handle: 132456, detect: true, templates: ['tmp/icons/save.png'], needles: ['保存'], objects: ['person'] },
+        seeAlso: ['screenshot', 'computer_locate', 'computer_mouse'],
       },
     },
   },
@@ -317,15 +395,17 @@ export const REGISTRY = {
 
   computer_locate: {
     purpose:
-      'Turning pixels into words and coordinates: read everything on screen with its boxes, find the line that says what you are looking for, or go straight to clicking it. This is how a label becomes a click point without the caller knowing any coordinates in advance.',
+      'Turning pixels into words and coordinates: read everything on screen with its boxes, find the line that says what you are looking for, find the picture that is what you are looking for, or go straight to clicking either. This is how a label or an icon becomes a click point without the caller knowing any coordinates in advance.',
     use: [
       'whenever the target is described by its text rather than by a coordinate',
+      'whenever the target has no useful text at all: a toolbar icon, a canvas widget, a logo — that is what the picture actions are for',
       'before clicking anything whose position you would otherwise have to guess',
       'to confirm what a window says after an action, without reading the image yourself',
     ],
     avoid: [
       'do not use it as a data extractor: the recogniser is a locator, and it misreads small mixed-script text',
       'do not screen-scrape what an application can tell you directly — a browser can report its own layout, and that is exact',
+      'do not reach for picture matching when the target has a label: text matching is cheaper and fails more honestly',
     ],
     needs: ['Windows PowerShell 5.1 and the OCR capability Windows ships; nothing to install'],
     next: ['computer_mouse {action:"click_text"} or the click_text action here', 'computer_screen {action:"screenshot"} to look at the same moment as an image'],
@@ -371,6 +451,41 @@ export const REGISTRY = {
         ],
         example: { action: 'click_text', needle: '开始演示', handle: 132456 },
         seeAlso: ['find', 'computer_mouse'],
+      },
+      image: {
+        summary:
+          'find a picture — an icon, a button, a logo, a checkbox — inside the screen, a window or a region, and return every place it matches with the screen coordinate of its centre, plus the text written on it when context is on.',
+        use: 'when the target has no text worth matching: a toolbar icon, a canvas widget, a logo, or a control whose label is an image.',
+        required: ['template'],
+        returns:
+          '{ found, matches[{ x, y, left, top, width, height, image, score, difference, scale, nearbyText[] }], best, faults, shot, marked, context, scales, elapsedMs } — x and y are the centre of the matched rectangle in screen coordinates, score is the zero-mean normalised correlation, image is the same box in the capture\'s own pixels, and nearbyText is what OCR read inside it when context is on.',
+        cost:
+          'one capture plus a pyramid search: roughly 50–120 ms for a full screen against a 32x32 template, and several times that when imageScale is "auto" and six sizes are tried. context:true adds one OCR pass over the same capture (about 0.3–0.7 s). One extra PNG is written unless mark is false.',
+        gotchas: [
+          'A miss is a score, not a verdict: read "best". Around 0.6–0.85 the shape is there but rendered differently — another display scale, another theme, a hover state; near 0.5 it is not on this screen. Lowering minScore until something matches is how a click lands on the wrong icon.',
+          'The template is compared on its own pixels, so a crop of a capture at this display scale is the best template there is. A picture taken from the web, or from a 100% screen being searched at 125%, needs imageScale:"auto" and still scores lower than an exact crop.',
+          'A template whose opaque pixels are nearly one flat colour is refused with a template-flat fault instead of being matched: correlation has no meaning without contrast inside the template, so a flat block is a job for region segmentation, not for this.',
+          'The score is about pixels and nothing else. When it lands in the ambiguous band, context:true is the cheap second opinion: the label written inside the match is what separates the right icon from a lookalike — and it is still only evidence, so read it rather than trusting it.',
+          'Identical icons give one match each, best first: choosing among them is the caller\'s decision, and click_image takes an index to name one.',
+          'The marked PNG is the evidence — it has the matches outlined on the capture. Look at it before acting on a score you did not expect; a score is a number about pixels, not about intent.',
+        ],
+        example: { action: 'image', template: 'tmp/icons/save.png', handle: 132456 },
+        seeAlso: ['click_image', 'find', 'computer_screen'],
+      },
+      click_image: {
+        summary: 'find a picture and click it, refusing to click at all when the picture is not on screen.',
+        use: 'the picture equivalent of click_text: the caller names an icon and the pointer goes to it, with no coordinate arithmetic in between.',
+        risk: 'moves the pointer and clicks the real desktop; with a handle the target window is raised to the front first.',
+        required: ['template'],
+        returns: '{ clicked, target, at, reason?, shot, marked, best, context } — clicked:false with a reason when the picture was missing, and nothing was clicked.',
+        cost: 'one capture, one search, then a guarded click: about a second, plus whatever the click itself triggers; context:true adds one OCR pass over the same capture.',
+        gotchas: [
+          'It refuses rather than guessing: no fallback to the nearest match, no click through a covering window. A wrong click in an unknown application is worse than no click.',
+          'The click lands on the centre of the matched rectangle, so crop the template to the thing you want hit. A template with generous margins around the icon still hits the icon only because the icon is centred in it.',
+          'A score above the floor is not proof of identity: a differently-themed or differently-scaled lookalike can score in the 0.85–0.95 band. When the click does not do what you expected, read the score, the nearbyText if it was asked for, and the marked capture before trying again.',
+        ],
+        example: { action: 'click_image', template: 'tmp/icons/save.png', handle: 132456 },
+        seeAlso: ['image', 'computer_mouse', 'click_text'],
       },
     },
   },
@@ -492,6 +607,200 @@ export const REGISTRY = {
         ],
         example: { action: 'key', chord: '^a', handle: 132456 },
         seeAlso: ['type', 'computer_window'],
+      },
+    },
+  },
+
+  computer_tray: {
+    purpose:
+      'The notification area as a person uses it: find a tray icon by looking at it, right-click it, read the menu that opens, and choose an item. The accessibility route is empty — the icons sit behind the hidden-icons chevron, that flyout has no discoverable children, and a tray icon carries no text of its own.',
+    use: [
+      'when a command or a state lives only on an application\'s tray icon: quit an app whose window will not close, open a background agent, read what a resident tool is offering',
+      'to find out what is actually in the tray when an application has no visible window',
+    ],
+    avoid: [
+      'do not use it as a general way to click things: a tray menu is modal while it is open and belongs to another application, so the blast radius of a wrong item is that application\'s own menu of commands',
+      'do not open a menu just to look if the caller already knows the item — invoke does both in one step and verifies that the menu went away',
+    ],
+    needs: ['Windows PowerShell 5.1 and the shell\'s taskbar; nothing to install'],
+    next: ['computer_screen {action:"screenshot"} to look at the tray yourself', 'computer_guide {action:"tool", tool:"computer_tray"} for the measured limits'],
+    actions: {
+      area: {
+        summary: 'the taskbar, the notification area, the chevron that unfolds the hidden icons and whether that flyout is open, with the coordinate space it was measured in.',
+        use: 'first, to learn where the tray is and whether the icon you want is already on the bar or folded away.',
+        required: [],
+        returns:
+          '{ ok, physical, awareness, screen, taskbar, notifyArea, chevron{rect,point}, pinned, pager, overflow{rect,open}, overflowOpen, popup, autoHide, warnings } — rectangles and points are in the pointer space the helper was pinned to.',
+        cost: 'one PowerShell spawn, tens of milliseconds; nothing is clicked.',
+        gotchas: [
+          'The geometry comes from the shell\'s own windows (`Shell_TrayWnd`, `TrayNotifyWnd`, `NotifyIconOverflowWindow`) and the chevron from the class of its child button. That is geometry, not identity: it says where to look, never which icon is which.',
+          '`physical: false` means the helper could not be pinned to per-monitor awareness, and then its rectangles are the scaled desktop while its captures are physical pixels — every coordinate in this tool means something else, and the actions here say so rather than guess.',
+          '`overflow.open` decides the next step: when it is false, the hidden icons are not on screen at all and `icons` has to unfold them before anything can be found.',
+        ],
+        example: { action: 'area' },
+        seeAlso: ['icons', 'dismiss'],
+      },
+      icons: {
+        summary: 'inventory the tray\'s icons and say what each one is, naming them by their tooltip and, where there is no tooltip, by the menu they open.',
+        use: 'to find an icon whose name you know but whose position you do not, or to see what is in the tray at all.',
+        required: [],
+        returns:
+          '{ found, matches[], searched[{scope,region,shot,blobs,backdrop,candidates,icons[{id,name,point,box,tipText,menuItems,menuText}],hovers,menus,notes,growth}], revealed, layout, pointerRestored, elapsedMs, notes[] }',
+        cost: 'about 1 s per icon hovered, 2–3 s per menu read, and one extra confirmation capture per hover: a named search that has to open menus for the unnamed icons covered the bar and the flyout in 75–110 s across eight candidates when this was measured. `scope:"overflow"` (when the icon is known to be hidden), `names:"tooltip"` and `hover:false` are what make it cheap.',
+        risk:
+          'MOVES THE REAL POINTER over every candidate and, unless names is "tooltip", right-clicks icons and opens their menus — each of which is dismissed with Escape. It also may unfold the hidden-icons flyout and leaves it unfolded.',
+        gotchas: [
+          'A tray icon is found by pixels, not by asking Windows: the flyout\'s icons are unlabelled drawings, so each candidate is hovered until a tooltip appears. Icons on the bar itself are found the same way.',
+          'Two naming channels, because one is not enough: measured on this machine, half the icons in the flyout have no tooltip at all — including DeepSeek Harness\'s own — and the only thing that names them is the menu they open. A match on `name` is therefore checked against the tooltip *and* against the menu text.',
+          'The hidden-icons flyout is light-dismiss: anything that takes activation takes it down, including the Escape that closes a menu read. The search re-reads the shell state and unfolds it again rather than trusting a reading taken earlier.',
+          'Opening a flyout is a real click with a real side effect. It is left open when the search needed it, so that a following `menu` or `invoke` can reach the icons; `dismiss` folds it away again.',
+          '`name` is matched as a case- and space-insensitive substring of the tooltip or of the whole joined menu text, because there is no reliable way to extract an application\'s name from an arbitrary menu.',
+        ],
+        example: { action: 'icons', name: 'DeepSeek' },
+        seeAlso: ['area', 'menu', 'invoke', 'dismiss'],
+      },
+      menu: {
+        summary: 'right-click a tray icon and read the menu it opens: every item with the point to click it.',
+        use: 'when the caller needs to know what an icon offers before choosing, or wants to decide from the items themselves.',
+        required: [],
+        returns:
+          '{ target, opened, box, boxSource, items[{text,x,y,left,top,width,height}], itemCount, popup, shot, before, after, reason?, notes[] } — item coordinates are screen coordinates, ready to click.',
+        cost: 'two captures of a 1120x900 region, one right-click, one settle, one recognition: 2–4 s.',
+        risk:
+          'REAL RIGHT-CLICK on the icon, and the menu it leaves open is modal to that application: it stays open when this returns. Press Escape, call a menu item, or use `dismiss`.',
+        gotchas: [
+          'The menu is measured, not assumed: the region is captured before and after the right-click, and the block that appeared is the menu. That is the only channel that works — measured here, an Electron application\'s tray menu is not a Win32 `#32768` menu at all but a `Chrome_WidgetWin_1` window, so window class enumeration can never find it.',
+          'The tooltip of the previous hover is allowed to fade before the baseline is captured. Without that, the difference is one tooltip subtracted from another and the menu box comes back as its wreckage.',
+          '`boxSource` says where the rectangle came from: `diff` (a block appeared on screen, the normal case) or `popup-window` (nothing appeared to change but a Win32 menu window exists). A classic Win32 tray menu is found either way; an application-drawn one only by `diff`.',
+          'An item\'s box is a line of text, not the whole menu row: clicking its centre is right, but a row is taller than its text and the text is what was measured.',
+        ],
+        example: { action: 'menu', name: 'DeepSeek' },
+        seeAlso: ['icons', 'invoke', 'dismiss'],
+      },
+      invoke: {
+        summary: 'right-click a tray icon and choose one of its menu items, answering the confirmation the application may open, and refusing when the item is not on the menu.',
+        use: 'the point of the tool: quit an application from its tray, open a background agent, or run the one command an icon offers.',
+        required: ['item'],
+        returns:
+          '{ clicked, item{text,x,y}, at, chosenFrom, menuClosed, menuClosedBy, menuDifference, confirmation{appeared,clicked,window,button,lines,verified,reason?}, menu{items}, candidates[]?, dismissed?, reason? }',
+        cost: 'a menu read plus one click, one verification capture and — when the command asks a question — a window wait of up to 4 s, a window capture and a second guarded click: 3–9 s.',
+        risk:
+          'A REAL CLICK on a menu item of another application, which runs that command, and then a real click on the affirmative button of the dialog it opens. Those are the application\'s own commands and some of them quit it, disconnect it, or change its mode.',
+        gotchas: [
+          'Choosing an item often does NOT do the thing — it asks. Measured here, `退出 DeepSeek Harness` opens a modal reading `退出 DeepSeek Harness?` with the buttons `退出` and `取消`, so a flow that stopped at the menu item never quit anything and parked a dialog in front of the user. This action therefore takes the window listing before the menu opens and answers a window that was not there before.',
+          'The dialog\'s affirmative button can carry the same word as the menu item (`退出` both times here), so the button is not found by text alone: the search is confined to the dialog\'s own capture, cancel words are excluded, and the LOWEST matching line wins because a dialog\'s buttons sit below its question.',
+          'A window that merely appeared is not necessarily a dialog: it also has to be smaller than 70% of the screen in both directions. That is what keeps "the application opened its settings window" from being answered with a click.',
+          'When the dialog cannot be identified the action presses Escape and says so, rather than clicking something plausible: a wrong button here either cancels the command silently or does something irreversible.',
+          'Declining is possible: confirm:false leaves a dialog open, which is only ever right when the caller intends to answer it itself.',
+        ],
+        example: { action: 'invoke', name: 'DeepSeek', item: '退出 DeepSeek Harness' },
+        seeAlso: ['icons', 'menu', 'dismiss'],
+      },
+      dismiss: {
+        summary: 'press Escape and fold the hidden-icons flyout away again, then report which of the two actually went away.',
+        use: 'to leave the tray as it was found after reading a menu or inventorying the hidden icons.',
+        required: [],
+        returns:
+          '{ steps[], win32PopupBefore, win32PopupAfter, overflowOpenBefore, overflowOpenAfter, closed, menuNote, warnings[] }',
+        cost: 'one or two keystrokes, a chevron click when the flyout is open, and two shell readings: under a second when nothing is open.',
+        risk: 'sends a real Escape to whatever has the focus, and clicks the chevron when the flyout is open.',
+        gotchas: [
+          'Escape goes to the focused window, not to a menu: with no menu open it reaches the application underneath. That is the price of a key that cannot be aimed, and it is why this is an explicit action rather than something done silently at the end of another one.',
+          '`win32Popup*` only ever describes `#32768` menus. An application that draws its own menu — DeepSeek Harness does — leaves those fields `null` whether the menu is open or closed, and `menuNote` says so instead of implying a verdict.',
+          'The flyout is the part that can be verified, because the shell reports whether its window is visible; that is what `closed` is based on.',
+        ],
+        example: { action: 'dismiss' },
+        seeAlso: ['icons', 'menu'],
+      },
+    },
+  },
+
+  computer_script: {
+    purpose:
+      'The library of scenarios, and the thing that runs them. A sequence of steps that took several tries to get right is written down once as an ordinary ES module and run again by name — with every tool reachable from inside it and every call it makes recorded afterwards. The plugin still ships no routines of its own: this is where the caller\'s routines go.',
+    use: [
+      'when a job has been worked out step by step and will be needed again — "find the window, click the icon, wait for the dialog, confirm"',
+      'when the caller wants to try a sequence before committing it: `run` accepts source directly, so a script can be run once and saved only if it worked',
+      'before writing one: `guide` is the authoring reference — the file shape, the whole API, the limits, and a worked example',
+    ],
+    avoid: [
+      'do not wrap a single action in a script: click_text is already one call, and a name to remember is not an improvement',
+      'do not put a script in the library that only works from one working directory or with one template path that nothing else knows about',
+      'do not run a script you have not read: `read` returns the source without executing it, and nothing here is sandboxed',
+    ],
+    needs: ['Windows PowerShell 5.1 for the actions a script calls; nothing to install'],
+    next: ['computer_script {action:"guide"} before writing one', 'computer_script {action:"read"} before running one you did not write'],
+    actions: {
+      list: {
+        summary: 'what scripts the library holds, with each one\'s description and whether it has been edited since it was saved.',
+        use: 'first, to see whether the scenario you are about to write already exists.',
+        required: [],
+        returns: '{ dir, exists, count, scripts[{ name, path, bytes, modified, description, args, indexed, stale, savedAt }] }',
+        cost: 'one directory listing and one small JSON read: milliseconds, and nothing is executed.',
+        gotchas: [
+          'Listing never imports a script, which is why the description comes from the library index rather than from the module. A script saved by hand — or edited after being saved — shows `stale:true` and its description may no longer be true. `read` the source before trusting it.',
+          'A directory with no scripts in it is reported as `exists:false` rather than as an error: the library is created by the first `save`.',
+        ],
+        example: { action: 'list' },
+        seeAlso: ['read', 'run', 'guide'],
+      },
+      read: {
+        summary: 'one script\'s source, without running it, plus the metadata block parsed out of the text.',
+        use: 'before running a script you did not write, and when you want to copy the shape of one that already works.',
+        required: ['name'],
+        returns: '{ name, path, source, bytes, modified, meta } — the whole file, verbatim.',
+        cost: 'one file read: milliseconds, and nothing is executed.',
+        gotchas: [
+          'The source comes from the file directly; `meta` is scraped from the text with a pattern rather than by importing the module, because importing runs it. A computed meta expression therefore comes back as null — the source is still there.',
+          'A script name is one path segment. To read one from somewhere else, pass `dir`.',
+        ],
+        example: { action: 'read', name: 'save-my-work' },
+        seeAlso: ['list', 'run'],
+      },
+      save: {
+        summary: 'write a script into the library, or replace the one with that name.',
+        use: 'once a sequence has been run successfully as source and is worth keeping.',
+        required: ['name', 'source'],
+        returns: '{ name, path, bytes, modified, created, meta }',
+        cost: 'one file write and one small JSON update: milliseconds.',
+        risk: 'writes a file that later runs with this process\'s privileges; replacing an existing name overwrites it.',
+        gotchas: [
+          'The source must `export default` an async function; anything else is refused before a file is written, because the runtime has nothing to call otherwise.',
+          'A name is one path segment — letters, digits, dot, dash, underscore — and that is what keeps `run` from being a general "execute this path" action.',
+          'The description kept for `list` is what you pass here, or the module\'s own `meta`; it is documentation, never a check.',
+        ],
+        example: { action: 'save', name: 'save-my-work', source: 'export default async ({ log }) => log("hi")', description: '最小示例' },
+        seeAlso: ['run', 'list', 'guide'],
+      },
+      run: {
+        summary: 'run a script from the library by name, or run source handed in directly, and return the record of what it did.',
+        use: 'the whole point: a scenario that is known to work, run again in one call — or a draft run before it is saved.',
+        required: [],
+        returns: '{ ok, script{name,path,inline,meta}, args, cwd, steps[{n,tool,action,args,ms,ok,result|error}], stepCount, logs[], returned, limits, error{kind,message,stack}, elapsedMs }',
+        cost: 'whatever the script does — the same actions, the same PowerShell spawns and the same captures, plus milliseconds of bookkeeping. `timeoutMs` and `maxSteps` bound it.',
+        risk: 'runs code in this process with this process\'s privileges: it can act on the real desktop, read files, and spawn processes. Read it first.',
+        gotchas: [
+          'A failing script does not throw the record away: `ok:false` still carries the step log, so the question "how far did it get" has an answer. The failed call is the last entry in `steps`.',
+          'The deadline is checked at each call, so a script that only uses the API stops at the next boundary; a script that spins in a loop of its own cannot be interrupted at all. Nothing here can stop arbitrary JavaScript once it is running.',
+          'A script cannot call computer_script: a script running scripts would spend someone else\'s budget and deadline.',
+          '`returned` is the script\'s own value, bounded and made JSON-safe. `ok:true` means the script ran to the end — not that the desktop did what it wanted; that has to be read out of the steps.',
+          'Source handed to `run` is written to a dot-prefixed file inside the library, imported, and deleted afterwards. An edited script is re-imported (the module cache is keyed on the file\'s timestamp), so fixing a bug and re-running runs the fix.',
+        ],
+        example: { action: 'run', name: 'save-my-work', args: { window: '记事本' } },
+        seeAlso: ['list', 'read', 'guide'],
+      },
+      guide: {
+        summary: 'the authoring reference: the file shape, the whole API a script is handed, the limits, the rules, and a worked example.',
+        use: 'before writing a script, and again when one fails in a way that looks like a misuse of the interface.',
+        required: [],
+        returns: '{ text, dir, count } — markdown, with the API table built from the live tools so it cannot describe an action that does not exist.',
+        cost: 'free: it reads the registry, the live schemas and the library listing, and executes nothing.',
+        gotchas: [
+          'The API table is generated from the registered tools, so every action a script can reach is listed there — but the plugin\'s own per-action pitfalls in computer_guide {action:"tool"} are still where the hazards live.',
+          'Nothing is sandboxed, and the guide says so rather than implying otherwise: a script can import anything, read anything and spawn anything the plugin process can.',
+        ],
+        example: { action: 'guide' },
+        seeAlso: ['save', 'run', 'list'],
       },
     },
   },

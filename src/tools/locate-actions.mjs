@@ -9,7 +9,7 @@
  * @module computer-use/tools/locate-actions
  */
 import { join, resolve } from 'node:path'
-import { clickText, screenshot as capture } from '../core/index.mjs'
+import { clickImage, clickText, findImage, screenshot as capture } from '../core/index.mjs'
 import { findLines, parseRegion, recogniseImage } from '../core/ocr.mjs'
 import { ComputerUseError } from './shared.mjs'
 
@@ -53,6 +53,51 @@ export function createLocateActions(config, logger) {
       language: typeof args.language === 'string' && args.language !== '' ? args.language : config.ocr.language,
       timeoutMs: config.ocr.timeoutMs,
     }
+  }
+
+  /**
+   * The settings the two picture actions work from.
+   *
+   * Everything that can be rejected from the arguments alone is rejected here, before a capture is
+   * taken: a call with a missing template or a nonsense score must cost nothing and must not touch
+   * the screen, and a caller that mixed up "handle" with "region" has to hear about it rather than
+   * get a capture of the wrong thing.
+   *
+   * @param {object} args - the tool arguments.
+   * @param {object} context - the tool context.
+   * @param {string} action - the calling action, for error messages.
+   * @returns {{templatePath: string, options: object}} the template and the core options.
+   */
+  function imageOptions(args, context, action) {
+    const templatePath = typeof args.template === 'string' ? args.template.trim() : ''
+    if (templatePath === '') {
+      throw new ComputerUseError(
+        `computer_locate ${action}: 需要 "template"（要查找的图片文件路径，PNG）。目标是图标/按钮/logo 时用它；目标是文字时用 find / click_text。`,
+      )
+    }
+    const region = parseRegion(args.region)
+    if (region !== null && args.handle !== undefined) {
+      throw new ComputerUseError(`computer_locate ${action}: 请二选一：handle（整窗）或 region（屏幕区域）。`)
+    }
+    if (args.minScore !== undefined && args.minScore !== null && (!Number.isFinite(Number(args.minScore)) || Number(args.minScore) < 0 || Number(args.minScore) > 1)) {
+      throw new ComputerUseError(`computer_locate ${action}: "minScore" 要在 0..1 之间。`)
+    }
+
+    const options = {
+      screenshotPath:
+        typeof args.path === 'string' && args.path !== '' ? resolve(context.cwd, args.path) : defaultCapturePath(config.screenshotDir),
+      mark: args.mark !== false,
+    }
+    if (args.minScore !== undefined && args.minScore !== null) options.minScore = Number(args.minScore)
+    if (args.imageScale !== undefined && args.imageScale !== null) options.scales = args.imageScale
+    if (Number.isFinite(Number(args.maxMatches))) options.maxMatches = Math.max(1, Math.round(Number(args.maxMatches)))
+    if (args.handle !== undefined) options.handle = Number(args.handle)
+    if (region !== null) options.region = region
+    if (args.context === true) {
+      options.context = true
+      options.ocr = { language: config.ocr.language, timeoutMs: config.ocr.timeoutMs, scale: config.ocr.scale }
+    }
+    return { templatePath: resolve(context.cwd, templatePath), options }
   }
 
   return {
@@ -166,6 +211,68 @@ export function createLocateActions(config, logger) {
         note: outcome.clicked
           ? '点击已发出，并且指针落地经过校验。应用有没有反应，要另外看。'
           : '没有点击：找不到目标时本动作不会退而求其次。',
+      }
+    },
+
+    /**
+     * Look for a picture on screen and return every place it matches.
+     * @param {object} args - the tool arguments.
+     * @param {object} context - the tool context.
+     * @returns {Promise<object>} the matches, in screen coordinates.
+     */
+    async image(args, context) {
+      const { templatePath, options } = imageOptions(args, context, 'image')
+      const located = await findImage(templatePath, options)
+      logger.info(
+        `computer-use: 找图 ${templatePath} → ${located.matches.length} 处` +
+          `${located.best === null ? '' : `（最高 ${located.best.score.toFixed(3)}）`}，${located.elapsedMs} ms`,
+      )
+      return {
+        action: 'image',
+        template: located.template,
+        found: located.found,
+        matches: located.matches,
+        best: located.best,
+        faults: located.faults,
+        shot: located.shot,
+        marked: located.marked,
+        context: located.context,
+        scales: located.scales,
+        elapsedMs: located.elapsedMs,
+        note: located.found
+          ? `x/y 是匹配框中心点的屏幕坐标，score 是去均值的归一化相关（1 = 同一张图）。` +
+            `${located.context === null ? '给了 context:true 就会把同一张截图上的文字也读回，附在每个命中的 nearbyText 上。' : 'nearbyText 是这次读到的、落在这个命中框里的文字。'}` +
+            '点击之前先看一眼 marked 那张图。'
+          : '没找到不等于不存在：先看 best 的分数。0.6~0.85 之间说明形状相近但渲染不同（缩放、主题、状态），可显式给 imageScale:"auto" 或调低 minScore；0.5 上下说明它不在这张图上。',
+      }
+    },
+
+    /**
+     * Look for a picture and click it, refusing to click when it is not there.
+     * @param {object} args - the tool arguments.
+     * @param {object} context - the tool context.
+     * @returns {Promise<object>} the outcome.
+     */
+    async click_image(args, context) {
+      const { templatePath, options } = imageOptions(args, context, 'click_image')
+      options.index = Number.isFinite(Number(args.index)) ? Number(args.index) : 0
+      if (typeof args.button === 'string' && args.button !== '') options.button = args.button
+
+      const outcome = await clickImage(templatePath, options)
+      return {
+        action: 'click_image',
+        template: templatePath,
+        clicked: outcome.clicked,
+        target: outcome.target,
+        at: outcome.at,
+        reason: outcome.reason,
+        shot: options.screenshotPath,
+        marked: outcome.located?.marked ?? null,
+        best: outcome.located?.best ?? null,
+        context: outcome.located?.context ?? null,
+        note: outcome.clicked
+          ? '点击已发出，指针落地经过校验。命中框与分数在 target 里：分数低于 0.95 时值得再截一张图确认点对了。'
+          : '没有点击：找不到目标时本动作不会退而求其次，也不会点“最像”的那个。',
       }
     },
   }

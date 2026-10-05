@@ -102,9 +102,33 @@ test('the resident surface stays inside its budget', () => {
     }
   }
   // Measured on 2026-10-04: 18.1 KB across seven tools and twenty-five actions, with the per-action
-  // detail moved into computer_guide. The cap is deliberately close: adding resident prose should be
-  // a decision, not a drift.
-  assert.ok(bytes < 22_000, `the model-facing surface grew to ${bytes} bytes`)
+  // detail moved into computer_guide. Measured again on 2026-10-05: 24.5 KB across eight tools and
+  // thirty actions, the growth being computer_tray's five actions. That is a decision and it was made
+  // deliberately — the tray is the one place where nothing else in this plugin can reach, so its
+  // actions have to be resident to be chosen at all. Its prose was cut twice before the cap moved, and
+  // the cap stays close: adding resident prose should be a decision, not a drift.
+  //
+  // Raised again on 2026-10-05, by 1.8 KB to 26.8 KB: computer_locate gained picture matching
+  // (image, click_image) and computer_screen.structure gained its "templates" argument. What is
+  // resident here is a choice about where the detail lives, and this time there was nowhere to move
+  // it to: a family tool's argument descriptions ARE its argument reference in computer_guide, which
+  // is generated from the live schema rather than kept in a second copy. The argument prose was cut
+  // to its shortest honest form before the cap moved.
+  //
+  // Measured a third time on 2026-10-05: 27 673 B — three query filters on structure (needles,
+  // objects, appearance) and one evidence flag on the two picture actions (context). Same reasoning
+  // as above; the cap moved to 28 000.
+  //
+  // Measured a fourth time, 30 402 B: a ninth tool. computer_script is five actions and six
+  // arguments, and it is the one tool whose arguments cannot be pushed into computer_guide instead,
+  // because a script is *written* by the caller — `run {source}` and `save {name, source}` are the
+  // interface to an authoring workflow, and an author cannot stop mid-sentence to fetch a reference.
+  // Its argument count was cut from eight to six before the cap moved: the description and the
+  // expected arguments now come from the script file's own `meta`, which is the only copy that can be
+  // right. What still bounds the shape of this surface is the two tests above — a 300-character
+  // ceiling on every action line, and no sentence repeated between a tool's description and its
+  // action list.
+  assert.ok(bytes < 31_000, `the model-facing surface grew to ${bytes} bytes`)
   const guide = byName.get('computer_guide')
   assert.ok(
     Buffer.byteLength(JSON.stringify(guide.parameters), 'utf8') < 3_000,
