@@ -16,5 +16,8 @@ components/vhfkey/device-node.log
 components/vhfkey/install-run.log
 components/vhfkey/monitor.log
 
+# The WinForms harness is compiled from source by run-harness.ps1; the exe is a build product.
+components/winform-harness/out/
+
 # Local agent scratch, never part of the plugin.
 .agents/
