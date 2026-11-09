@@ -38,12 +38,13 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync, openSync, readSync, closeSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { SHARED_OCR_DIR } from './home.mjs'
+import { clampRegion, crop, readPngFile, writePngFile } from './png.mjs'
 import {
   OcrEngineError,
   closeEngine as closeEngineInternal,
+  engineSearchPath,
   engineStatus,
   findEngine,
   recogniseWithEngine,
@@ -59,8 +60,9 @@ export const OCR_SCRIPT = resolve(PLUGIN_ROOT, 'src', 'bin', 'ocr.ps1')
 /**
  * This plugin's own `vendor/ocr`, the layout that existed before the shared home.
  *
- * The offline engine is installed by `dsh-ocr`, into `~/.dsh-plugins/ocr` — one 44 MB copy per
- * user, shared with this plugin. A copy left here by an older layout is still found.
+ * The offline engine is installed by `dsh-ocr`, into `~/.dsh-plugins/ocr` — one 44 MB copy per user,
+ * shared with this plugin. A copy left here by an older layout is still found, because the search path
+ * in `home.mjs` includes it; this constant is kept as the name of that one location.
  */
 export const LEGACY_OCR_DIR = resolve(PLUGIN_ROOT, 'vendor', 'ocr')
 
@@ -68,16 +70,18 @@ export const LEGACY_OCR_DIR = resolve(PLUGIN_ROOT, 'vendor', 'ocr')
 export const OFFLINE_ENGINE_EXECUTABLES = ['RapidOCR-json.exe', 'RapidOCR_json.exe', 'PaddleOCR-json.exe', 'PaddleOCR_json.exe']
 
 /**
- * Find an offline OCR engine, in the shared home first and this checkout second.
+ * Find an offline OCR engine, along the plugin's shared-dependency search path.
  *
  * A thin alias for {@link findEngine} in `ocr-engine.mjs`, kept because it is the name the rest of
  * this plugin and its tests already use. The search itself lives with the client that speaks the
- * engine's protocol, so there is one answer to "where is the engine" rather than two.
+ * engine's protocol, so there is one answer to "where is the engine" rather than two — and it covers
+ * an `ocr/` (or `vendor/ocr`) that travels with the plugin, and the shared `~/.dsh-plugins/ocr` as the
+ * fallback.
  *
  * @returns {{path: string, directory: string, source: string}|null} the engine, or null.
  */
 export function findOfflineEngine() {
-  const layout = findEngine([join(LEGACY_OCR_DIR, 'rapidocr-json'), join(LEGACY_OCR_DIR, 'paddleocr-ppocrv5')])
+  const layout = findEngine()
   if (layout === null) return null
   return { path: layout.executable, directory: layout.directory, source: layout.source }
 }
@@ -269,6 +273,53 @@ export function imageSize(path) {
 }
 
 /**
+ * Crop one rectangle out of a PNG file and write it as its own file.
+ *
+ * This is how "read only this part of the image" is honoured. The shared engine is handed a file and
+ * reads all of it — it has no crop of its own — so a region has to become a real, smaller image
+ * before either recogniser sees it. Doing it here rather than letting the Windows wrapper crop
+ * internally is what makes the two engines answer in the same space: the returned `region` is the
+ * box that was actually cut, already clipped to the image, and adding its origin back to a line's
+ * coordinates puts that line in the caller's own pixel space.
+ *
+ * Only PNG is decoded: this plugin carries a PNG codec and no JPEG one, and reading a JPEG whole
+ * when a region was asked for would answer a different question than the one that was asked. So a
+ * non-PNG is refused, loudly, with the two ways out.
+ *
+ * @param {string} imagePath - the PNG to cut from.
+ * @param {{x: number, y: number, width: number, height: number}} region - the rectangle to keep.
+ * @param {string} outPath - where to write the crop. The caller owns the directory.
+ * @returns {{path: string, region: object, width: number, height: number, source: {width: number, height: number}}}
+ *   the file written, the box that was actually cut, and the source's dimensions.
+ * @throws {OcrError} when the file is not a decodable PNG, or the region lies outside it.
+ */
+export function cropImageRegion(imagePath, region, outPath) {
+  let image
+  try {
+    image = readPngFile(imagePath)
+  } catch (error) {
+    throw new OcrError(
+      `只看一部分（region）需要 PNG 输入：${imagePath} 不是本插件能解码的 PNG` +
+        `（${error instanceof Error ? error.message : String(error)}）。去掉 region 读整张图，或先把要读的部分裁成 PNG。`,
+    )
+  }
+  if (region.x >= image.width || region.y >= image.height) {
+    throw new OcrError(
+      `region 落在图片之外：图片是 ${image.width}x${image.height}，region 起点是 (${region.x}, ${region.y})。`,
+    )
+  }
+  const box = clampRegion(region, image)
+  writePngFile(outPath, crop(image, box))
+  return {
+    path: outPath,
+    region: box,
+    width: box.width,
+    height: box.height,
+    source: { width: image.width, height: image.height },
+  }
+}
+
+/**
  * Turn the caller's options into the wrapper's command line.
  * @param {string} imagePath - the image to read.
  * @param {object} options - `{ region, scale, language }`.
@@ -391,11 +442,12 @@ export async function recogniseViaWinRT(imagePath, options = {}) {
  */
 export async function recogniseViaEngine(imagePath, options = {}) {
   if (!existsSync(imagePath)) throw new OcrError(`OCR 的输入图片不存在：${imagePath}`)
-  const layout = findEngine([join(LEGACY_OCR_DIR, 'rapidocr-json'), join(LEGACY_OCR_DIR, 'paddleocr-ppocrv5')])
+  const layout = findEngine()
   if (layout === null) {
     throw new OcrEngineError(
-      `没有找到共享 OCR 引擎（找过 ${SHARED_OCR_DIR} 与 ${LEGACY_OCR_DIR}）。` +
-        '它由 dsh-ocr 安装：text_setup {action:"install"}。没有引擎时会自动退到 Windows 自带识别器。',
+      `没有找到共享 OCR 引擎（找过 ${engineSearchPath().join(' 与 ')}）。` +
+        '它由 dsh-ocr 安装：text_setup {action:"install"}；随插件的副本放在 <插件>\\ocr 或 <插件>\\vendor\\ocr。' +
+        '没有引擎时会自动退到 Windows 自带识别器。',
     )
   }
 

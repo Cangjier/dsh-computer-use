@@ -22,6 +22,8 @@ import { createWindowTool } from './window.mjs'
 import { createWindowActions } from './window-actions.mjs'
 import { createLocateTool } from './locate.mjs'
 import { createLocateActions } from './locate-actions.mjs'
+import { createOcrReadTool } from './ocr-read.mjs'
+import { createOcrReadActions } from './ocr-read-actions.mjs'
 import { createMouseTool } from './mouse.mjs'
 import { createMouseActions } from './mouse-actions.mjs'
 import { createKeyboardTool } from './keyboard.mjs'
@@ -56,6 +58,7 @@ export function toolDefinitions(config, logger) {
     createScreenTool(createScreenActions(config, logger)),
     createWindowTool(createWindowActions(config, logger)),
     createLocateTool(createLocateActions(config, logger)),
+    createOcrReadTool(createOcrReadActions(config, logger)),
     createMouseTool(createMouseActions(config, logger)),
     createKeyboardTool(createKeyboardActions(config, logger)),
     createTrayTool(createTrayActions(config, logger)),

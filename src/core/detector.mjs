@@ -8,6 +8,10 @@
  * is entirely about **reading** those two and about the one thing a still image needs that a video
  * frame does not: no ffmpeg, because the pixels are already decoded.
  *
+ * Those two are read along the plugin's shared-dependency search path (`home.mjs`): the plugin's own
+ * directory is asked first, so an offline copy that carries them finds them there, and the shared
+ * `~/.dsh-plugins` is the fallback. Both are resolved per call, never cached as a path.
+ *
  * That is the whole reason this is a separate module rather than a call into the recorder's
  * detector: the recorder's pipeline reads frames through ffmpeg, and a desktop screenshot has
  * already been read by `png.mjs` into exactly the RGB bytes a tensor is built from. Reaching for
@@ -31,7 +35,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { SHARED_LIB_DIR, SHARED_YOLO_DIR } from './home.mjs'
+import { SHARED_LIB_DIR, pickShared } from './home.mjs'
 import { resize, toRgb24 } from './png.mjs'
 
 /** Raised when detection cannot run, or a model output cannot be read. */
@@ -88,40 +92,64 @@ export const CLASS_LABELS_ZH = Object.freeze({
   scissors: '剪刀', 'teddy bear': '玩偶', 'hair drier': '吹风机', toothbrush: '牙刷',
 })
 
-/** Where the ONNX runtime's three files live, under the shared library directory. */
+/** Where the ONNX runtime's three files live below the primary shared library directory. */
 export const RUNTIME_PACKAGE_DIR = join(SHARED_LIB_DIR, 'onnxruntime-web', 'node_modules', 'onnxruntime-web')
+
+/** The runtime's three files, below its package directory. */
+const RUNTIME_FILES = Object.freeze({
+  entry: ['dist', 'ort.wasm.mjs'],
+  binary: ['dist', 'ort-wasm-simd-threaded.wasm'],
+  loader: ['dist', 'ort-wasm-simd-threaded.mjs'],
+})
 
 /**
  * Resolve the runtime's entry and binary, whether or not they exist.
  *
  * Both paths are returned even when nothing is there, so an error can name the file that was
  * expected instead of saying "the runtime is missing" and leaving the reader to guess where it
- * should have been.
+ * should have been. A copy only counts when the loader entry and the WASM binary are **both** there: a
+ * half-unpacked runtime must not shadow a working one further down the search path.
  *
- * @returns {{entry: string, binary: string, loader: string, packageDir: string, exists: boolean}} the resolution.
+ * @returns {{entry: string, binary: string, loader: string, packageDir: string, source: string, exists: boolean, tried: object[]}} the resolution.
  */
 export function resolveRuntime() {
-  const packageDir = RUNTIME_PACKAGE_DIR
-  const entry = join(packageDir, 'dist', 'ort.wasm.mjs')
-  const binary = join(packageDir, 'dist', 'ort-wasm-simd-threaded.wasm')
-  const loader = join(packageDir, 'dist', 'ort-wasm-simd-threaded.mjs')
-  return { entry, binary, loader, packageDir, exists: existsSync(entry) && existsSync(binary) }
+  const resolved = pickShared(
+    ['lib', 'onnxruntime-web', 'node_modules', 'onnxruntime-web'],
+    undefined,
+    (path) => existsSync(join(path, ...RUNTIME_FILES.entry)) && existsSync(join(path, ...RUNTIME_FILES.binary)),
+  )
+  const packageDir = resolved.path
+  return {
+    entry: join(packageDir, ...RUNTIME_FILES.entry),
+    binary: join(packageDir, ...RUNTIME_FILES.binary),
+    loader: join(packageDir, ...RUNTIME_FILES.loader),
+    packageDir,
+    source: resolved.source,
+    exists: resolved.exists,
+    tried: resolved.tried,
+  }
 }
 
 /**
- * Resolve the detector model: a configured path first, then the shared home.
+ * Resolve the detector model: a configured path first, then the shared search path.
  *
  * @param {object} [config] - normalized plugin config.
- * @returns {{path: string, source: 'config'|'home', exists: boolean, bytes: number|null}} the resolution.
+ * @returns {{path: string, source: string, exists: boolean, bytes: number|null, tried: object[]}} the resolution.
  */
 export function resolveDetectorModel(config = {}) {
   const configured = config?.detector?.modelPath
   if (typeof configured === 'string' && configured.trim() !== '') {
     const path = resolve(configured.trim())
-    return { path, source: 'config', exists: existsSync(path), bytes: sizeOf(path) }
+    return { path, source: 'config', exists: existsSync(path), bytes: sizeOf(path), tried: [] }
   }
-  const path = join(SHARED_YOLO_DIR, DETECTOR_MODEL.file)
-  return { path, source: 'home', exists: existsSync(path), bytes: sizeOf(path) }
+  const resolved = pickShared(['models', 'yolo', DETECTOR_MODEL.file])
+  return {
+    path: resolved.path,
+    source: resolved.source,
+    exists: resolved.exists,
+    bytes: sizeOf(resolved.path),
+    tried: resolved.tried,
+  }
 }
 
 /**
@@ -157,12 +185,14 @@ export function detectorState(config = {}) {
   const reasons = []
   if (!model.exists) {
     reasons.push(
-      `目标检测模型不在 ${model.path}：它由 dsh-screen-recorder 安装（该插件的 screen_setup {action:"install_detector"}）。`,
+      `目标检测模型不在 ${model.path}（找过 ${model.tried.map((entry) => entry.path).join('、')}）：` +
+        '它由 dsh-screen-recorder 安装（该插件的 screen_setup {action:"install_detector"}）；随插件的副本放在 <插件>\\models\\yolo。',
     )
   }
   if (!runtime.exists) {
     reasons.push(
-      `ONNX 推理运行时不在 ${runtime.entry}：它由 dsh-video-audio 安装（audio_setup {action:"install"}）。`,
+      `ONNX 推理运行时不在 ${runtime.entry}（找过 ${runtime.tried.map((entry) => entry.path).join('、')}）：` +
+        '它由 dsh-video-audio 安装（audio_setup {action:"install"}）；随插件的副本放在 <插件>\\lib\\onnxruntime-web。',
     )
   }
 
@@ -178,7 +208,12 @@ export function detectorState(config = {}) {
       license: DETECTOR_MODEL.license,
       classes: DETECTOR_MODEL.classes,
     },
-    runtime: { entry: runtime.entry, binary: runtime.binary, exists: runtime.exists },
+    runtime: {
+      entry: runtime.entry,
+      binary: runtime.binary,
+      source: runtime.source,
+      exists: runtime.exists,
+    },
     missing,
     reason: reasons.length === 0 ? null : reasons.join(' '),
   }

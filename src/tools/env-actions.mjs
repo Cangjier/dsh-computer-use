@@ -29,6 +29,7 @@ import {
 } from '../core/index.mjs'
 import { measureImageMapping, measureWindowCapture } from '../core/calibrate.mjs'
 import { buildPixelSpace, imageRectToPointer, imageToPointer, pointerToImage, sameDesktop } from '../core/space.mjs'
+import { sharedHomeState } from '../core/home.mjs'
 import { ocrEngineStatus } from '../core/ocr.mjs'
 import { detectorState } from '../core/detector.mjs'
 import { windowByHandle } from '../core/automation.mjs'
@@ -117,6 +118,39 @@ function paths() {
 }
 
 /**
+ * Which copy of each shared dependency answered, and where else it was looked for.
+ *
+ * The distinction this makes visible is the one an offline copy turns into a real question: a machine
+ * that has both a plugin carrying its own dependencies and the per-user shared directory has two of
+ * everything, and "which one is this plugin actually reading" decides whether replacing one of them
+ * changes anything. `source` names the root that answered — `plugin` is a file next to the plugin
+ * itself, `plugin-vendor` is the same thing under `vendor\`, `home` is `~/.dsh-plugins`, `env` is what
+ * `DSH_PLUGIN_HOME` points at, `config` is a path the caller set. The plugin's own directory is asked
+ * first and the shared directory is the fallback, so `home` means "the plugin carried nothing".
+ *
+ * @returns {object} the resolution report, with the roots in search order.
+ */
+function sharedAssets() {
+  const layout = sharedHomeState()
+  const engine = ocrEngineStatus()
+  const detector = detectorState()
+  return {
+    sharedRoot: layout.sharedRoot,
+    source: layout.source,
+    envVar: layout.envVar,
+    pluginRoot: layout.pluginRoot,
+    roots: layout.roots,
+    ocr: engine.found
+      ? { found: true, directory: engine.layout.directory, source: engine.layout.source }
+      : { found: false, searched: engine.searched },
+    detector: {
+      model: { path: detector.model.path, source: detector.model.source, exists: detector.model.exists },
+      runtime: { entry: detector.runtime.entry, source: detector.runtime.source, exists: detector.runtime.exists },
+    },
+  }
+}
+
+/**
  * Build the `computer_env` action table.
  * @param {object} config - normalized plugin config.
  * @param {object} logger - the host plugin's logger.
@@ -190,6 +224,9 @@ export function createEnvActions(config, logger) {
           note: '可用性只代表设备能被打开、驱动有应答；输入是否真的到达，只有 click 的落点校验和 computer_env {action:"verify_pointer"} 能回答。',
         },
         paths: paths(),
+        // Which copy of each shared dependency answered, so an offline bundle and a machine-wide
+        // install are told apart rather than silently mixed.
+        shared: sharedAssets(),
         // The repair that matches this machine, as steps a caller can run, or null when nothing is missing.
         repair,
         ocr: { language: config.ocr.language, scale: config.ocr.scale, timeoutMs: config.ocr.timeoutMs },

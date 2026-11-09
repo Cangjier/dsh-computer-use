@@ -38,7 +38,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { SHARED_OCR_DIR } from './home.mjs'
+import { sharedCandidates } from './home.mjs'
 
 /** Raised when the engine cannot be found, started, or understood. */
 export class OcrEngineError extends Error {
@@ -52,17 +52,18 @@ export class OcrEngineError extends Error {
 }
 
 /**
- * One installation of the shared engine, this plugin's own `vendor/ocr`, or both.
+ * One installation of the shared engine: the machine-wide copy, the offline bundle's copy, or a
+ * `vendor/ocr` left by the layout that predates both.
  *
- * `source` is carried so a status report can say where the engine was found rather than only that
- * one exists: the two layouts have different owners, and "which copy am I using" is the first
- * question when a machine has both.
+ * `source` is carried so a status report can say *where* the engine was found rather than only that one
+ * exists: the layouts have different owners, and "which copy am I using" is the first question when a
+ * machine has several. `explicit` means a caller named the directory itself.
  *
  * @typedef {object} EngineLayout
  * @property {string} executable - the engine program.
  * @property {string} directory - the package directory, which is also the working directory.
  * @property {string|null} modelsDirectory - the directory holding the ONNX files.
- * @property {'home'|'legacy'} source - which of the two known layouts this is.
+ * @property {'explicit'|'plugin'|'plugin-vendor'|'env'|'home'} source - the rule that found it.
  */
 
 /** Recogniser files per language, exactly as the package ships them. */
@@ -118,11 +119,41 @@ export const ENGINE_NO_TEXT = 101
 export const ENGINE_IDLE_MS = 60_000
 
 /**
+ * The directory names the engine ships its package under, one per upstream source.
+ *
+ * Both are tried because the two packages are drop-in equivalents for this plugin: whichever one an
+ * offline bundle carries is the one that answers.
+ */
+export const ENGINE_PACKAGE_DIRS = Object.freeze(['rapidocr-json', 'paddleocr-ppocrv5'])
+
+/**
+ * Every package directory the engine would be looked for in, in search order.
+ *
+ * Separate from {@link findEngine} because a *miss* has to be explainable: the search path can be
+ * printed, so "no engine" comes with the list of places that were empty rather than with a single
+ * path the caller may not have expected.
+ *
+ * @param {string[]} [directories] - extra package directories to try, ahead of the known ones.
+ * @returns {string[]} absolute candidate directories.
+ */
+export function engineSearchPath(directories = []) {
+  return [
+    ...directories,
+    ...sharedCandidates('ocr').flatMap((entry) => ENGINE_PACKAGE_DIRS.map((name) => join(entry.path, name))),
+  ]
+}
+
+/**
  * Find an installed copy of the shared engine.
  *
- * The shared home comes first because that is what `dsh-ocr` installs into, and this plugin's own
- * `vendor/ocr` is only a leftover from the layout that predates it — kept readable so a machine that
- * installed the older way keeps working, not as a place to install anything.
+ * The search path is the plugin's shared-dependency search (see `home.mjs`): an explicit directory a
+ * caller named, then the plugin's own — `ocr/` or `vendor/ocr` next to the plugin, which is what an
+ * offline copy carries — and only then the shared directory, `~/.dsh-plugins/ocr`, that `dsh-ocr`
+ * installs into. An offline copy therefore uses what it carried, and a machine that has an engine
+ * installed still works when the plugin carries nothing.
+ *
+ * Resolved per call rather than at import: the engine can be installed while this process is running,
+ * and a path frozen at startup would miss exactly the install that was just performed.
  *
  * @param {string[]} [directories] - extra package directories to try, ahead of the known ones.
  * @returns {EngineLayout|null} the layout, or null when no engine is installed.
@@ -130,8 +161,9 @@ export const ENGINE_IDLE_MS = 60_000
 export function findEngine(directories = []) {
   const candidates = [
     ...directories.map((directory) => ({ directory, source: 'explicit' })),
-    { directory: join(SHARED_OCR_DIR, 'rapidocr-json'), source: 'home' },
-    { directory: join(SHARED_OCR_DIR, 'paddleocr-ppocrv5'), source: 'home' },
+    ...sharedCandidates('ocr').flatMap((entry) =>
+      ENGINE_PACKAGE_DIRS.map((name) => ({ directory: join(entry.path, name), source: entry.source })),
+    ),
   ]
   for (const candidate of candidates) {
     const executable = ['RapidOCR-json.exe', 'RapidOCR_json.exe', 'PaddleOCR-json.exe', 'PaddleOCR_json.exe']
@@ -570,11 +602,12 @@ export async function recogniseWithEngine(layout, imagePath, options = {}) {
  * Report the shared engine without starting it.
  *
  * `exists` answers "is there an engine on disk", `arguments` shows the command line a call would
- * build — which is the fastest way to see that a recogniser file is missing — and `process` says
- * whether the child is currently up.
+ * build — which is the fastest way to see that a recogniser file is missing — `process` says whether
+ * the child is currently up, and `searched` lists every directory that was tried, so a miss names the
+ * places that were empty instead of one path the caller may not have expected.
  *
  * @param {string[]} [directories] - extra package directories to look in.
- * @returns {{found: boolean, layout: EngineLayout|null, arguments: string[], languages: string[], process: object|null}} the report.
+ * @returns {{found: boolean, layout: EngineLayout|null, arguments: string[], languages: string[], process: object|null, searched: string[]}} the report.
  */
 export function engineStatus(directories = []) {
   const layout = findEngine(directories)
@@ -584,6 +617,7 @@ export function engineStatus(directories = []) {
     arguments: layout === null ? [] : engineArguments(layout),
     languages: Object.keys(ENGINE_LANGUAGES),
     process: shared === null ? null : shared.stats(),
+    searched: engineSearchPath(directories),
   }
 }
 

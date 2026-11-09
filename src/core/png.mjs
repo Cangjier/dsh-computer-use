@@ -168,7 +168,7 @@ export function decodePng(bytes) {
     )
   }
 
-  const unfiltered = unfilter(raw, header.height, rowBytes, header.bitDepth)
+  const unfiltered = unfilter(raw, header.height, rowBytes, channels, header.bitDepth)
   const data = toRgba({ header, unfiltered, rowBytes, channels, palette, transparency })
 
   return {
@@ -215,13 +215,19 @@ function channelsFor(colorType) {
  * @param {Buffer} raw - the inflated data, filter byte first on every row.
  * @param {number} height - rows.
  * @param {number} rowBytes - bytes per row, filters excluded.
- * @param {number} bitDepth - the file's bit depth, which decides the pixel step used by filters.
+ * @param {number} channels - channels per pixel, which with the bit depth decides the filter step.
+ * @param {number} bitDepth - the file's bit depth.
  * @returns {Buffer} the unfiltered rows, still packed.
  * @throws {PngError} on an unknown filter type.
  */
-function unfilter(raw, height, rowBytes, bitDepth) {
+function unfilter(raw, height, rowBytes, channels, bitDepth) {
   const out = Buffer.alloc(rowBytes * height)
-  const bytesPerPixel = Math.max(1, Math.ceil(bitDepth / 8))
+  // The filter step is one whole PIXEL, not one sample: with the bit depth alone every 8-bit image
+  // would get a step of 1, and Sub / Average / Paeth rows would decode as noise of exactly the right
+  // size. It stayed hidden because the plugin's own captures come from System.Drawing, which writes
+  // filter type 2 — the one filter that never consults the step. PNGs from anywhere else do use the
+  // other four, and they are what a hand-made template is.
+  const bytesPerPixel = Math.max(1, Math.ceil((channels * bitDepth) / 8))
   let previous = Buffer.alloc(rowBytes)
   let cursor = 0
 
@@ -547,16 +553,33 @@ export function setPixel(image, x, y, rgba) {
 }
 
 /**
+ * Clip a rectangle to an image, the way {@link crop} does.
+ *
+ * Exported because a caller that crops an image and then maps the result's coordinates back needs
+ * the SAME numbers the crop used: a box that was clipped twice, differently, moves every box in the
+ * answer by the difference. Pure, and negative origins are clamped rather than refused — a crop
+ * cannot start before the image, and a region that hangs off the edge is a region, not an error.
+ *
+ * @param {{x: number, y: number, width: number, height: number}} box - the region.
+ * @param {{width: number, height: number}} size - the image it is clipped to.
+ * @returns {{x: number, y: number, width: number, height: number}} the clipped rectangle.
+ */
+export function clampRegion(box, size) {
+  const x = Math.max(0, Math.min(Math.round(box.x), size.width - 1))
+  const y = Math.max(0, Math.min(Math.round(box.y), size.height - 1))
+  const width = Math.max(1, Math.min(Math.round(box.width), size.width - x))
+  const height = Math.max(1, Math.min(Math.round(box.height), size.height - y))
+  return { x, y, width, height }
+}
+
+/**
  * Extract a rectangle as its own image.
  * @param {RgbaImage} image - the source.
  * @param {{x: number, y: number, width: number, height: number}} box - the region, clipped to the image.
  * @returns {RgbaImage} the copy.
  */
 export function crop(image, box) {
-  const x = Math.max(0, Math.min(Math.round(box.x), image.width - 1))
-  const y = Math.max(0, Math.min(Math.round(box.y), image.height - 1))
-  const width = Math.max(1, Math.min(Math.round(box.width), image.width - x))
-  const height = Math.max(1, Math.min(Math.round(box.height), image.height - y))
+  const { x, y, width, height } = clampRegion(box, image)
   const out = createImage(width, height)
   for (let row = 0; row < height; row += 1) {
     image.data.copy(out.data, row * width * 4, ((y + row) * image.width + x) * 4, ((y + row) * image.width + x + width) * 4)

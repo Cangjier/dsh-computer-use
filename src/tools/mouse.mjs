@@ -12,7 +12,7 @@ import { CWD_PROPERTY, TRANSPORT_PROPERTY, defineFamilyTool } from './shared.mjs
 export const MOUSE_TOOL_NAME = 'computer_mouse'
 
 /** Every action this family exposes, in dispatch order. */
-export const MOUSE_ACTIONS = ['move', 'click', 'click_client', 'scroll']
+export const MOUSE_ACTIONS = ['move', 'click', 'click_client', 'scroll', 'scroll_to']
 
 /** Which buttons a click can name. */
 const BUTTONS = ['left', 'right', 'middle']
@@ -55,6 +55,54 @@ export function createMouseTool(actions) {
         type: 'object',
         additionalProperties: true,
         description: 'scroll: move the pointer here first, as {x,y}, so the scroll lands in the window you mean.',
+      },
+      needle: {
+        type: ['string', 'array'],
+        items: { type: 'string' },
+        description: 'scroll_to: the text to look for, or several strings at once.',
+      },
+      template: {
+        type: 'string',
+        description: 'scroll_to: the picture to look for, as a PNG file, for a target with no text.',
+      },
+      region: {
+        type: ['string', 'object'],
+        additionalProperties: true,
+        description: 'scroll_to: the screen rectangle to watch and search, as "x,y,width,height" or {x,y,width,height}. Give it, or a handle.',
+      },
+      step: {
+        type: 'number',
+        description: 'scroll_to: wheel notches per step; positive is away from the user. Default -1, toward the end of a list.',
+      },
+      maxSteps: {
+        type: 'number',
+        description: 'scroll_to: steps at most. Default 12, ceiling 60; each costs a capture and a recognition.',
+      },
+      noChangePixels: {
+        type: 'number',
+        description: 'scroll_to: pixels that may differ between two frames before the rectangle counts as moved. Default 16.',
+      },
+      minScore: {
+        type: 'number',
+        description: 'scroll_to template: correlation a match must reach, 0..1. Default 0.85.',
+      },
+      imageScale: {
+        type: ['number', 'string', 'array'],
+        items: { type: 'number' },
+        description: 'scroll_to template: how much larger the picture may be on screen than the template, or "auto".',
+      },
+      mark: {
+        type: 'boolean',
+        description: 'scroll_to template: also write the hit frame with the matches outlined. Default true.',
+      },
+      engine: {
+        type: 'string',
+        enum: ['auto', 'local', 'winrt'],
+        description: 'scroll_to needle: which recogniser reads the frames. "auto" prefers the installed engine; "winrt" is the one Windows ships, which reads some frames the other reports as noise.',
+      },
+      exact: {
+        type: 'boolean',
+        description: 'scroll_to needle: require a whole line to equal the needle instead of containing it. Default false.',
       },
       transport: TRANSPORT_PROPERTY,
       cwd: CWD_PROPERTY,

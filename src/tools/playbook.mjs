@@ -71,6 +71,7 @@ export const GLOBAL_RULES = {
     'nearbyText is the cross-channel line: every element carries the words written inside it. It is computed from everything that was READ, not from what the filters kept, so narrowing the element list never removes the evidence about a rectangle — asking for one label must not hide the others on the same button.',
     'The channels report; they do not vote. Nothing re-ranks a template match because a label was or was not on it, and no element is the average of two sources. Agreement between channels is evidence for the caller to read, not a decision the plugin makes.',
     'Each find, read or image call takes a fresh capture: the answer describes the screen at that instant. Between the capture and the click the screen can change, which is why the click carries a handle and re-checks the foreground.',
+    'Text off a file is computer_ocr_read {action:"read"}: the same recogniser and the same boxes, but in the image\'s own pixels, because a file does not record which part of the desktop it came from. Its "region" is a real crop, made before recognition, which is how a small label in a saved screenshot is read reliably.',
   ],
   cost: [
     'Every action spawns at least one PowerShell process, which is the real cost: tens of milliseconds for a read of the pointer or a key, a few hundred for a click with its guards, and roughly 150–300 ms for a capture plus the file write.',
@@ -100,6 +101,7 @@ export const GLOBAL_RULES = {
     'The text went to the wrong window → no handle was given to type, or focus was taken away afterwards. Read computer_window {action:"foreground"} before typing.',
     'Chinese text did not appear, or only part of it → the device transports only carry ASCII. The action falls through to SendInput; if the text still does not appear, the target is ignoring synthetic input entirely.',
     'The label cannot be found → the recogniser, not the label: read the region first, or capture it and look at the image. A smaller region at a larger scale reads better than a full screen.',
+    'A saved screenshot, or a region of one, needs reading → computer_ocr_read {action:"read", image:"…", region:"x,y,w,h"}: it never touches the desktop, its crop is what makes small text legible, and the crop is left on disk as evidence of what was actually recognised.',
     'The label is found but the control has none, or the icon is the only thing that identifies it → the picture channel: make a template from a capture of this screen and use image / click_image.',
     'The picture cannot be found, or the score is 0.6–0.85 → it is drawn at another size, theme or state: retry with imageScale:"auto" and a template cut from this same screen. A score near 0.5 means it is not there.',
     'A structure filter returned an empty list → read the channel summary: "kept: 0" against a non-zero total is the filter, and the note names what was read. An empty channel and a filter that matched nothing are different facts, and confusing them sends you looking for a bug that is not there.',

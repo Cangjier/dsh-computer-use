@@ -128,7 +128,22 @@ test('the resident surface stays inside its budget', () => {
   // right. What still bounds the shape of this surface is the two tests above — a 300-character
   // ceiling on every action line, and no sentence repeated between a tool's description and its
   // action list.
-  assert.ok(bytes < 31_000, `the model-facing surface grew to ${bytes} bytes`)
+  // Measured a fifth time on 2026-10-05: 32 443 B — computer_mouse gained scroll_to, the first
+  // action in this plugin whose loop lives inside the action instead of in the caller. Its eleven
+  // arguments are what make that loop honest (what to look for and whether a line must match whole,
+  // which rectangle to watch, how far one step goes, when the rectangle counts as unmoving, and which
+  // recogniser reads the frames), and a family tool's argument descriptions ARE its argument reference
+  // in computer_guide, which is generated from this schema rather than kept in a second copy — so
+  // there is nowhere to move them to. The prose was cut to its shortest honest form first, the same
+  // way as every time before this one. The cap moved to 32 500.
+  //
+  // Measured a sixth time on 2026-10-14: 34 586 B — a tenth tool, computer_ocr_read, one action and
+  // five arguments. It exists because the recogniser could only ever be pointed at the screen: a
+  // capture the caller had saved, a crop, or an image that arrived from anywhere else had no way in,
+  // and its "region" argument is what makes a small crop legible, since the shared engine reads the
+  // whole file it is given and ignores any scale. The prose was cut twice before the cap moved — the
+  // tool description, three argument descriptions and the "needs" line — and the cap moved to 34 800.
+  assert.ok(bytes < 34_800, `the model-facing surface grew to ${bytes} bytes`)
   const guide = byName.get('computer_guide')
   assert.ok(
     Buffer.byteLength(JSON.stringify(guide.parameters), 'utf8') < 3_000,

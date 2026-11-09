@@ -36,6 +36,7 @@ export const TOOL_ORDER = [
   'computer_screen',
   'computer_window',
   'computer_locate',
+  'computer_ocr_read',
   'computer_mouse',
   'computer_keyboard',
   'computer_tray',
@@ -490,6 +491,42 @@ export const REGISTRY = {
     },
   },
 
+  computer_ocr_read: {
+    purpose:
+      'The recogniser pointed at a file instead of at the screen: read the text off an image that is already on disk — a saved screenshot, a crop, a picture from anywhere — with every line in that image\'s own pixels. Nothing here touches the desktop.',
+    use: [
+      'when the picture is on disk rather than on screen: a saved screenshot, a crop, an image handed in by something other than this machine\'s display',
+      'to read a region of a capture at its best: cropping first is how small, mixed-script text becomes legible, and the crop is done here rather than left to a recogniser that would read the whole file',
+      'to check a capture the caller is about to act on, before it acts',
+    ],
+    avoid: [
+      'do not use it to find something to CLICK: a file carries no record of where it was on the desktop, so its coordinates are image coordinates and clicking them would be a guess — computer_locate captures and answers in screen coordinates',
+      'do not use it as a document reader: it returns boxes and text, not layout, tables or reading order',
+    ],
+    needs: ['Windows PowerShell 5.1; the shared offline engine when it is installed, Windows\' own recogniser otherwise'],
+    next: ['computer_locate {action:"read"} for the same text in screen coordinates'],
+    actions: {
+      read: {
+        summary: 'read every line of text off an image file, each with its box in that image\'s own pixels, and return the joined text.',
+        use: 'to read a saved screenshot, a crop, or any picture that is already on disk — including one this plugin captured a moment ago.',
+        required: ['image'],
+        returns:
+          '{ image, crop, region, origin, width, height, engine, language, lineCount, dropped, elapsedMs, lines[{ text, score, x, y, width, height, box }], text, fault, note } — width and height describe the caller\'s image, crop is the file that was actually recognised (null when none was cut), and every coordinate is in the caller image\'s own pixels, never screen coordinates.',
+        cost:
+          'one recognition: roughly 0.3–0.7 s for a full screen once the shared engine is warm, about a second more when the Windows recogniser answers instead. A region adds one PNG decode, one crop and one small file write.',
+        gotchas: [
+          'These are IMAGE coordinates, not screen coordinates: the file does not record which part of the desktop it came from, and the plugin will not invent an origin. To act on what was read, use computer_locate (which captures and answers in screen space) or convert with the origin computer_screen {action:"screenshot"} reported for that capture.',
+          'score is null whenever the Windows recogniser answered, because it reports no confidence at all. A reading whose "fault" is set came from that weaker recogniser, and small mixed-script text is exactly what it misreads — the text is a locator and a hint, not ground truth.',
+          'region is honoured by cropping the PNG with this plugin\'s own codec, so a non-PNG input is refused rather than quietly read whole. That is deliberate: the shared engine has no crop of its own, and reading the whole file would answer a different question than the one asked.',
+          'The crop really is a new file, left on disk and named in "crop" — it is exactly what was recognised, so a surprising reading can be looked at instead of guessed about.',
+          'The shared engine reads the file it is given and ignores any scale: giving a bigger image is the only way to help it, which is what a tight region does.',
+        ],
+        example: { action: 'read', image: 'tmp/screens/dialog.png', region: '0,120,600,80' },
+        seeAlso: ['computer_locate', 'computer_screen'],
+      },
+    },
+  },
+
   computer_mouse: {
     purpose:
       'Moving the real pointer and pressing its buttons, with the guard rails that make a click land where it was aimed: the pointer is moved first, its arrival is confirmed, and a click aimed at a window is withheld unless that window is in front and owns the point.',
@@ -501,7 +538,9 @@ export const REGISTRY = {
       'do not click by coordinates you have not confirmed: a click always "succeeds", and the damage is done by where it landed',
       'prefer click_text when the target has a label: it cannot land on the wrong thing, because it refuses when the label is absent',
     ],
-    needs: ['Windows PowerShell 5.1; the virtual HID client only for the device transports (SendInput works without it)'],
+    needs: [
+      'Windows PowerShell 5.1; the virtual HID client only for the device transports (SendInput works without it); the OCR capability Windows ships only for scroll_to with a needle',
+    ],
     next: ['computer_screen {action:"screenshot"} or computer_locate {action:"read"} to confirm what happened'],
     actions: {
       move: {
@@ -552,14 +591,35 @@ export const REGISTRY = {
         use: 'to reach content that is off-screen, or to prove that a panel actually scrolls.',
         risk: 'scrolls whatever is under the pointer: the pointer is moved to the given position first when one is supplied.',
         required: ['notches'],
-        returns: '{ notches, at, transport } — positive notches scroll away from the user (content moves up).',
+        returns: '{ notches, at, transport } — positive notches scroll away from the user, which walks toward the beginning of a document or the top of a list; negative walks toward the end.',
         cost: 'one device write, tens of milliseconds; no capture.',
         gotchas: [
           'The sign convention is the one the device declares: positive is away from the user, which is the same in both transports.',
           'Without a target position the scroll lands wherever the pointer happens to be, which may be a different window from the one you meant.',
+          'One notch is not one row. The whole count goes out as a single wheel notification whose delta is notches × 120, and the application decides how far that scrolls — measured on this machine, one notch moved a sidebar list about four rows, and ten notches landed where eighty did. Scroll in ones when the distance matters, and confirm each one with a capture.',
+          'The action reports the transport and nothing about the result: a scroll that moved nothing looks exactly like one that worked. Use scroll_to when the point is to arrive somewhere.',
         ],
         example: { action: 'scroll', notches: -3, at: { x: 640, y: 500 } },
-        seeAlso: ['click', 'computer_locate'],
+        seeAlso: ['scroll_to', 'click', 'computer_locate'],
+      },
+      scroll_to: {
+        summary: 'scroll a watched rectangle one step at a time until a label or a picture appears in it, or until it stops changing.',
+        use: 'to reach something in a long list that has to be scrolled to, when the target is a label or an icon rather than a coordinate — the scrolling counterpart of computer_locate find and image.',
+        risk: 'scrolls the real desktop and reads it with OCR; the pointer is parked in the middle of the watched rectangle first, because a wheel goes to whatever is under it.',
+        required: ['region 或 handle', 'needle 或 template'],
+        returns:
+          '{ found, hit, matches, stopped, steps, notchesSent, step, at, frame, marked, trail, elapsedMs } — hit carries channel:"text"|"image" and the screen centre of the match, stopped is "found" | "no-change" | "max-steps", and trail records every step\'s capture path and changed-pixel count.',
+        cost: 'one capture plus one recognition per step, roughly 0.5–2 s each, plus one wheel notification; the 12-step default is therefore ten to twenty seconds of real time.',
+        gotchas: [
+          'It never clicks. What comes back is a coordinate with the evidence behind it; computer_mouse {action:"click"} does the clicking, guards included.',
+          'A needle is a substring of a recognised line unless exact:true, which requires the whole line to equal it — after lower-casing and dropping the spaces a recogniser inserts between CJK glyphs. That is the difference between a row reading exactly xl-example and a row reading 插件滚动查找 xl-example, and it is what to reach for when a phrase appears inside several rows.',
+          'stopped:"no-change" is the end of the list — and also the signature of a wheel that is not reaching the container at all. Check at, and check that the pointer sits on the scrollable part rather than on a fixed header inside the same rectangle.',
+          'The end test is pixels, not text: two frames whose changed-pixel count is at or below noChangePixels count as one picture. A blinking caret or an animation inside the rectangle keeps the count up, so raise noChangePixels for such a region.',
+          'A miss is not proof of absence. The installed recogniser can fail on a whole frame that is perfectly legible: measured on this machine, a sidebar frame of four rows came back as "切 / o / o / y!qnd-aibue / Srsae" from the bundled engine while the recogniser Windows ships read all four — including the row being searched for — from the same pixels. When a needle that is certainly on screen is missed, retry the same call with engine:"winrt" before believing the target is absent. A template scores in the 0.6–0.85 band when it is drawn at another scale; crop it from this same screen.',
+          'Both channels can hit in one frame; a text hit wins and the choice is stated in hit.channel rather than left implicit.',
+        ],
+        example: { action: 'scroll_to', region: '0,330,440,266', needle: 'xl-example', step: -1, maxSteps: 12 },
+        seeAlso: ['scroll', 'computer_locate', 'click'],
       },
     },
   },

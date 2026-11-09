@@ -9,13 +9,14 @@ DSH 决定做什么、点哪里、做没做对  →  computer_* 工具确定性�
 **插件只提供单步动作，流程与判断全部归 DSH。** 没有「填完这张表单」「登录」这类例程，因为把例程写进工具，就等于把用户真正要的判断写死了。
 
 - 工具清单、能力全解、关键事实与已知限制：[docs/能力全解.md](docs/能力全解.md)
+- **离线包**（无网机器上部署，依赖随包走，约 340 MB）：[docs/offline-deploy.md](docs/offline-deploy.md)
 - **WinForms 测试靶机与端到端验收**：[components/winform-harness/](components/winform-harness/)（18/18 检查通过，见下）
 - 拆分前的逐能力审计（每条结论带 `file:line`）：[docs/审计-自动化能力.md](docs/审计-自动化能力.md)
 - 虚拟 HID 驱动：构建 / 安装 / 重启后验证清单：[docs/驱动方案-重启后恢复清单.md](docs/驱动方案-重启后恢复清单.md)
 
 ---
 
-## 工具（9 个工具 / 41 个 action / 常驻 30.4 KB）
+## 工具（10 个工具 / 43 个 action / 常驻 34.6 KB）
 
 | 工具 | action | 做什么 |
 | --- | --- | --- |
@@ -24,7 +25,8 @@ DSH 决定做什么、点哪里、做没做对  →  computer_* 工具确定性�
 | `computer_screen` | `screenshot` `cursor` `size` `structure` | 截图 / 读指针 / 读显示尺寸；**`structure` 把一张截图变成结构**：区域、文字、检测框、**你给的图片**四个通道一次跑完，每个都带图内坐标与可点击坐标、带 `nearbyText`（框里写了什么），并且三个通道各自可被 `needles` / `objects` / `appearance` 收窄 |
 | `computer_window` | `windows` `find` `foreground` `focus` `calibrate` | 窗口枚举与查找、前台确认、置前、内容区偏移的测量与换算 |
 | `computer_locate` | `read` `find` `click_text` `image` `click_image` | 屏幕文字连坐标一起读回；按文字定位；**按图片定位**（模板匹配）；两者都是**找到才点，找不到不点**；`context:true` 让命中带上框里的文字 |
-| `computer_mouse` | `move` `click` `click_client` `scroll` | 移动并**校验落点**、点击（可带窗口守卫）、客户区坐标点击、滚轮 |
+| `computer_ocr_read` | `read` | 读**磁盘上的图片**（保存的截图、裁下来的块、别处来的图）：同一个识别器，每行连框返回，但坐标是**图片自己的像素**、**不动桌面**；`region` 先用本插件自己的 PNG 编解码器真裁一张图再识别，非 PNG 明确拒绝而不是整张读掉 |
+| `computer_mouse` | `move` `click` `click_client` `scroll` `scroll_to` | 移动并**校验落点**、点击（可带窗口守卫）、客户区坐标点击、滚轮；**`scroll_to` 逐格滚动并逐格认字或找图**，命中即停、画面不再变化即判定到底，只返回坐标与证据、不点击 |
 | `computer_keyboard` | `type` `key` | 输入文字、发送按键或和弦；给窗口句柄时先置前并确认前台 |
 | `computer_tray` | `area` `icons` `menu` `invoke` `dismiss` | **通知区域**：找到托盘图标（含折叠在 `^` 里的）、右键、读出菜单、按名字点中一项；图标靠悬停读 tooltip 与打开菜单来认，不靠无障碍接口 |
 | `computer_script` | `list` `read` `save` `run` `guide` | **脚本库**：把已经跑通的场景写成文件存下来，按名字再跑；脚本里能调到全部工具；`guide` 是写脚本的完整参考 |
@@ -232,7 +234,7 @@ run  → ok:true，3 步：computer_window.find 487ms → computer_locate.click_
 
 | | 共享引擎（默认） | Windows 自带（回退） |
 |---|---|---|
-| 在哪 | `~/.dsh-plugins/ocr/rapidocr-json`（`dsh-ocr` 装，44 MB，本插件不下载不分发） | `Windows.Media.Ocr`，零安装 |
+| 在哪 | `~/.dsh-plugins/ocr/rapidocr-json`（`dsh-ocr` 装，44 MB，本插件不下载不分发；插件目录里自带的 `<插件>/ocr` 优先，见下节「共享依赖」） | `Windows.Media.Ocr`，零安装 |
 | 速度 | 首次 0.9 s（载模型），后续 **0.36 s**（常驻子进程） | 约 0.2 s |
 | 质量 | 本机屏幕上 43 行、中文 0.99+ | `TypeScript` 读成 `TvoeScriDt` |
 
@@ -443,6 +445,45 @@ PASS — 18/18 checks passed
 
 ---
 
+## 共享依赖：插件目录优先，共享目录保底
+
+ffmpeg、OCR 引擎、YOLO 模型、ONNX 运行时都是**全族共用**的静态依赖。它们原本只有一个位置
+（`~/.dsh-plugins`，更早是 `<插件>/vendor`），于是「把插件拷到另一台机器」这件事本身不成立：文件
+在，路径不在。现在 `src/core/home.mjs` 把它当成一条**搜索路径**：插件目录优先，共享目录是保底。
+
+| 顺序 | 根 | 是什么 |
+|---|---|---|
+| 1 | `<插件>/` | 插件自己带的：`models/`、`ffmpeg/`、`ocr/`、`lib/` |
+| 2 | `<插件>/vendor/` | 同一件事放在 `vendor/` 下——共享目录出现之前，全族就是这么放的 |
+| 3 | 共享目录：`DSH_PLUGIN_HOME`，否则 `~/.dsh-plugins/` | **保底**：插件目录里找不到才用它 |
+
+两条规则：
+
+- **插件目录里有的，就一定用插件目录里的。** 拷贝走的插件因此是自洽的；而 `~/.dsh-plugins` 里那份
+  照旧服务那些什么都没带的安装——两边都不需要改配置。
+- **`DSH_PLUGIN_HOME` 只挪动保底那一层，不越过插件目录。** 想强制换成别的一份，就把插件目录里的同名
+  目录删掉或改名——「插件目录优先」本身就是这条设计。
+- **导出的 `SHARED_*` 常量永远指共享目录**，而「这一次用了哪一份」是**每次调用现查**的。理由很具体：
+  OCR 引擎可以在进程运行中被安装（`text_setup {action:"install"}`），导入时就定死的路径会在最需要它
+  的那一刻过期。
+
+问「现在用的是哪一份」：
+
+```
+computer_env {action:"probe"}    # shared.roots 是完整搜索顺序；shared.ocr / shared.detector 各带 source
+```
+
+`source` 就是上表的规则名（`plugin` / `plugin-vendor` / `home` / `env`，显式配置的路径是 `config`）。
+看到 `home` 就意味着「插件自己没带，用的是共享目录那一份」。
+`computer_screen {action:"structure"}` 的 `detector` 段同样带它。
+
+**离线包**：`tools/build-offline.ps1` 把依赖直接打进插件目录（`<插件>/models`、`<插件>/ffmpeg`、
+`<插件>/ocr`、`<插件>/lib`，约 340 MB），插到别的机器上不用联网、也不需要有 `~/.dsh-plugins`；随包的
+`manifest.json` 记下每个文件的大小与 SHA-256。装法与验证写在包里的 `README-OFFLINE.md`（源文档：
+`docs/offline-deploy.md`）。
+
+---
+
 ## 安装
 
 ```powershell
@@ -455,6 +496,9 @@ PASS — 18/18 checks passed
 装好后 `computer_*` 工具当场可用。**改插件源码后需要重启 DSH**：Node 按路径缓存 ES 模块，重新启用插件不会重新导入。
 
 依赖：Windows + PowerShell 5.1（系统自带）。OCR 与目标检测的模型**都在共享目录**：没有就退到 Windows 自带识别器／不跑检测，都会在返回值里说明，不会静默降级。
+
+无网机器：先在本机 `powershell -File tools/build-offline.ps1` 出包（或用现成的离线包），再按
+`docs/offline-deploy.md` 安装——依赖随包走，目标机器上不需要 `~/.dsh-plugins`，也不需要联网。
 
 ## 典型调用序列
 
@@ -511,6 +555,7 @@ computer_tray {action:"dismiss"}                                 # 收起折叠�
 - **没有剪贴板、没有 UI Automation、没有无障碍树、没有 PostMessage**。它像人一样操作桌面——这正是它能对付忽略合成输入的程序的原因，也是它读不到控件值的原因。
 - **没有拖拽**：按下/抬起没有暴露。
 - **没有例程**：每次调用一步，插件无法撤销一串操作。
+- **`computer_ocr_read` 的坐标是图片自己的像素，不是屏幕坐标**：文件不记录自己来自屏幕的哪一块，所以这些坐标不能直接拿去点；要点击读到的位置用 `computer_locate`，或拿 `computer_screen {action:"screenshot"}` 当时报的 `origin` 自己换算。它的 `region` 只接受 PNG（裁剪用的是本插件自己的编解码器），非 PNG 会被明确拒绝而不是整张读掉。
 - **区域分区对「光底深色小字」不可靠**：字核常与背景连成一块，文字位置请以 OCR 的 `text` 元素为准。
 - **图片匹配不做旋转与镜像**：模板转 90°、翻转、或换成另一种配色（不是亮度/对比度的仿射变化）都匹配不上，分数会掉到 0.5 上下。多尺度只有 `imageScale` 里列出的那几个（`"auto"` = 1 / 0.75 / 1.25 / 0.5 / 1.5 / 2），任意比例不在其中。
 - **纯色模板会被拒绝**：`template-flat` 是设计上的拒绝，不是失败——相关度对一块没有内部对比度的图没有意义。要找纯色块请用 `structure` 的 `region` 元素。
@@ -533,11 +578,12 @@ MIT，见 [LICENSE](LICENSE)。共享目录里的模型与引擎各有各的许�
 ## 自检
 
 ```bash
-node --test "tests/*.test.mjs"                    # 204 项：工具面不变量、config、坐标换算、托盘几何与聚类、
+node --test "tests/*.test.mjs"                    # 225 项：工具面不变量、config、坐标换算、托盘几何与聚类、
                                                   # PNG 编解码与光标测量、模板匹配与结构化元素坐标、
                                                   # 四通道过滤与 nearbyText、脚本库与步数/超时限制、
-                                                  # 分区与分类、OCR 纯函数、键位、脚本编码、驱动/客户端恢复分流
-node src/bin/surface-report.mjs                   # 常驻 schema 字节账与 action 行预算（30 438 B / 上限 31 000 B）
+                                                  # 分区与分类、OCR 纯函数、读图裁剪与坐标回映射、键位、
+                                                  # 脚本编码、驱动/客户端恢复分流
+node src/bin/surface-report.mjs                   # 常驻 schema 字节账与 action 行预算（34 586 B / 上限 34 800 B）
 powershell -File components/winform-harness/run-harness.ps1 -RunDir tmp/harness/run
 node components/winform-harness/verify-click-loop.mjs tmp/harness/run   # 端到端点击验收（18/18）
 ```

@@ -10,8 +10,12 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { apply, inject, name, normalizeConfig } from '../index.mjs'
 import { TOOL_NAMES, toolDefinitions } from '../src/tools/index.mjs'
+
+/** A file that certainly exists, whoever runs the tests from wherever: this test file itself. */
+const EXISTING_FILE = fileURLToPath(new URL('./plugin.test.mjs', import.meta.url))
 
 const logger = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -126,6 +130,13 @@ test('every action rejects a malformed call from its arguments, without touching
     ['computer_locate', 'image', { template: 'icon.png', handle: 1, region: '1,2,3,4' }, /请二选一/],
     ['computer_locate', 'image', { template: 'icon.png', minScore: 3 }, /"minScore"/],
     ['computer_locate', 'click_image', { template: 'icon.png', minScore: -1 }, /"minScore"/],
+    ['computer_ocr_read', 'read', {}, /需要 "image"/],
+    ['computer_ocr_read', 'read', { image: '   ' }, /需要 "image"/],
+    ['computer_ocr_read', 'read', { image: 'no-such-image.png' }, /图片不存在/],
+    ['computer_ocr_read', 'read', { image: EXISTING_FILE, engine: 'nope' }, /"engine"/],
+    ['computer_ocr_read', 'read', { image: EXISTING_FILE, minScore: 3 }, /"minScore"/],
+    ['computer_ocr_read', 'read', { image: EXISTING_FILE, region: '0,0,10,10' }, /PNG/],
+    ['computer_ocr_read', 'read', { image: EXISTING_FILE, region: '0,0,10' }, /region/],
     ['computer_screen', 'screenshot', { handle: 1, region: '1,2,3,4' }, /请二选一/],
     ['computer_screen', 'structure', { templates: 'icon.png' }, /需要数组/],
     ['computer_screen', 'structure', { templates: [{}] }, /"path"/],
@@ -146,6 +157,19 @@ test('every action rejects a malformed call from its arguments, without touching
     ['computer_window', 'calibrate', { handle: 5 }, /需要 \{x,y\}/],
     ['computer_mouse', 'move', {}, /"x"/],
     ['computer_mouse', 'scroll', {}, /"notches"/],
+    ['computer_mouse', 'scroll_to', {}, /需要 "needle"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x' }, /需要 "region"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', handle: 1 }, /请二选一/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', handle: 'abc' }, /正整数窗口句柄/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', step: 0 }, /"step" 不能是 0/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', maxSteps: 0 }, /"maxSteps"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', maxSteps: 999 }, /"maxSteps"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', noChangePixels: -1 }, /"noChangePixels"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', minScore: 3 }, /"minScore"/],
+    ['computer_mouse', 'scroll_to', { template: 'no-such-template.png', region: '1,2,3,4' }, /读不出模板图/],
+    ['computer_mouse', 'scroll_to', { needle: '   ', region: '1,2,3,4' }, /需要 "needle"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', engine: 'nope' }, /"engine"/],
+    ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', imageScale: 0 }, /"imageScale"/],
     ['computer_mouse', 'click_client', { handle: 'x' }, /需要 "handle"/],
     ['computer_mouse', 'click_client', { handle: 1 }, /需要 "client"/],
     ['computer_keyboard', 'type', {}, /需要 "text"/],
@@ -162,6 +186,21 @@ test('every action rejects a malformed call from its arguments, without touching
       `${toolName}.${action} should refuse from its arguments alone`,
     )
   }
+})
+
+test('scroll_to declares the knobs its loop needs, and explains itself in the resident schema', () => {
+  const tool = surface().get('computer_mouse')
+  const action = tool.parameters.properties.action
+
+  assert.ok(action.enum.includes('scroll_to'), 'scroll_to must be dispatchable')
+  assert.match(action.description, /scroll_to — /, 'scroll_to needs a one-line explanation in the action enum')
+  for (const property of ['needle', 'template', 'region', 'step', 'maxSteps', 'noChangePixels', 'minScore', 'imageScale', 'mark', 'engine', 'exact']) {
+    assert.ok(tool.parameters.properties[property] !== undefined, `computer_mouse needs a "${property}" property for scroll_to`)
+  }
+
+  // Nothing but `action` is required, so the action stays callable with just what to look for and
+  // where to look: every other knob has a documented default.
+  assert.deepEqual(tool.parameters.required, ['action'])
 })
 
 test('an unknown transport is rejected through the schema enum rather than at run time', () => {

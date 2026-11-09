@@ -14,12 +14,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { deflateSync } from 'node:zlib'
 import {
   PngError,
   changedBounds,
   centroid,
   createImage,
   crop,
+  crc32,
   decodePng,
   difference,
   encodePng,
@@ -46,8 +48,88 @@ test('an image encodes and decodes back to the same pixels', () => {
   assert.deepEqual(getPixel(decoded, 0, 0), [10, 20, 30, 255])
 })
 
-test('a corrupt file is refused rather than decoded into noise', () => {
-  const bytes = encodePng(createImage(8, 8))
+/** One PNG chunk: length, type, body, CRC. */
+function chunk(type, body) {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(body.length)
+  const payload = Buffer.concat([Buffer.from(type, 'ascii'), body])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(payload) >>> 0)
+  return Buffer.concat([length, payload, crc])
+}
+
+/** The Paeth predictor, as the encoder side of a filter needs it. */
+function paethLeft(a, b, c) {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  return pb <= pc ? b : c
+}
+
+/** Encode one row with a chosen PNG filter, against the row above it. */
+function filterRow(type, raw, previous, bpp) {
+  const out = Buffer.alloc(raw.length)
+  for (let index = 0; index < raw.length; index += 1) {
+    const left = index >= bpp ? raw[index - bpp] : 0
+    const up = previous === null ? 0 : previous[index]
+    const upLeft = previous !== null && index >= bpp ? previous[index - bpp] : 0
+    const predict = type === 1 ? left : type === 2 ? up : type === 3 ? (left + up) >> 1 : type === 4 ? paethLeft(left, up, upLeft) : 0
+    out[index] = (raw[index] - predict) & 0xff
+  }
+  return out
+}
+
+test('every PNG row filter decodes back to the pixels it encodes', () => {
+  // The plugin's own captures use filter type 2 only, which never consults the per-pixel step — so a
+  // decoder that gets that step wrong passes every round-trip test and still turns any PNG written by
+  // another tool into noise of exactly the right size. This fixture uses all five filters, one per row.
+  const width = 4
+  const height = 5
+  const bpp = 3
+  const rows = []
+  for (let y = 0; y < height; y += 1) {
+    const raw = Buffer.alloc(width * bpp)
+    for (let x = 0; x < width; x += 1) {
+      raw[x * 3] = (20 + x * 7 + y * 11) & 0xff
+      raw[x * 3 + 1] = (200 - x * 5 - y * 13) & 0xff
+      raw[x * 3 + 2] = (90 + x * 3 + y * 17) & 0xff
+    }
+    rows.push(raw)
+  }
+
+  const scanlines = rows.map((raw, y) =>
+    Buffer.concat([Buffer.from([y]), filterRow(y, raw, y === 0 ? null : rows[y - 1], bpp)]),
+  )
+
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 2 // colour type: truecolour
+  const bytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(scanlines))),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+
+  const decoded = decodePng(bytes)
+  assert.equal(decoded.width, width)
+  assert.equal(decoded.height, height)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      assert.deepEqual(
+        getPixel(decoded, x, y),
+        [rows[y][x * 3], rows[y][x * 3 + 1], rows[y][x * 3 + 2], 255],
+        `filter type ${y} must decode row ${y} pixel ${x} back to what was encoded`,
+      )
+    }
+  }
+})
+
+test('a corrupt file is refused rather than decoded into noise', () => {  const bytes = encodePng(createImage(8, 8))
   const corrupt = Buffer.from(bytes)
   // Break one byte of the IDAT body: the CRC check is what catches it.
   corrupt[corrupt.length - 20] = corrupt[corrupt.length - 20] ^ 0xff

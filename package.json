@@ -16,6 +16,11 @@
     "src",
     "cordis.patch.yml",
     "docs",
+    "components",
+    "ffmpeg",
+    "ocr",
+    "models",
+    "lib",
     "README.md"
   ],
   "dsh": {

@@ -1,24 +1,53 @@
 /**
  * `computer_mouse` actions.
  *
- * `click` and `click_client` come straight from the core, guards included. `move` and `scroll` are
- * built here out of the same primitives, with the same arrival check `click` uses: a transport that
- * cannot position the pointer is skipped rather than trusted, because a device that accepts a report
- * and moves nothing is indistinguishable from success at the API level.
+ * `click` and `click_client` come straight from the core, guards included. `move`, `scroll` and
+ * `scroll_to` are built here out of the same primitives, with the same arrival check `click` uses: a
+ * transport that cannot position the pointer is skipped rather than trusted, because a device that
+ * accepts a report and moves nothing is indistinguishable from success at the API level.
+ *
+ * `scroll_to` is the one action here that reads the screen as well as touching it, because a wheel
+ * notification says nothing about how far the application scrolled. It watches one rectangle: capture,
+ * search, compare with the frame before, step again — and a rectangle that stopped changing is the end
+ * of the list, not a reason to keep scrolling.
  *
  * @module computer-use/tools/mouse-actions
  */
+import { join, resolve } from 'node:path'
 import {
   TRANSPORT_PREFERENCE,
+  annotateMatches,
   click as coreClick,
   clickClient as coreClickClient,
   desktop,
+  difference,
+  findLines,
+  matchTemplate,
+  normaliseScales,
+  parseRegion,
+  readPngFile,
+  recogniseImage,
+  screenshot as capture,
   virtualMouseInput,
+  windowByHandle,
+  writePngFile,
 } from '../core/index.mjs'
 import { ComputerUseError } from './shared.mjs'
 
 /** Three pixels of slack: absolute positioning quantises the desktop onto 0..32767 and rounds. */
 const ARRIVAL_TOLERANCE = 3
+
+/** How many scroll steps `scroll_to` takes when the caller does not say. */
+const DEFAULT_SCROLL_TO_STEPS = 12
+
+/** The ceiling on `scroll_to` steps: each one is a capture plus a recognition, so it is not free. */
+const MAX_SCROLL_TO_STEPS = 60
+
+/** Changed pixels below which two consecutive frames of the watched rectangle count as one picture. */
+const DEFAULT_NO_CHANGE_PIXELS = 16
+
+/** The template-match floor `scroll_to` starts from, the same one the locate actions use. */
+const DEFAULT_MIN_SCORE = 0.85
 
 /** Turn any thrown value into a message worth showing a caller. */
 function message(error) {
@@ -30,6 +59,40 @@ function requireNumber(value, where) {
   const number = Number(value)
   if (!Number.isFinite(number)) throw new ComputerUseError(`computer_mouse: ${where} 需要数字。`)
   return number
+}
+
+/**
+ * Send one wheel step through the first mouse transport that accepts it.
+ *
+ * This is the whole of `scroll`, and the whole of one iteration of `scroll_to`: the notification
+ * carries `notches * 120` as a single wheel delta, which is the only thing this plugin controls. How
+ * far the application scrolls for it is the application's decision, which is why `scroll_to` measures
+ * the result instead of counting on it.
+ *
+ * @param {number} notches - wheel notches, signed; positive is away from the user.
+ * @param {string|undefined} requested - a transport the caller insisted on.
+ * @returns {Promise<string>} the transport that carried it.
+ * @throws {ComputerUseError} when no transport took it.
+ */
+async function scrollOnce(notches, requested) {
+  const order = requested ? [requested] : TRANSPORT_PREFERENCE.mouse
+  const failures = []
+  for (const transport of order) {
+    try {
+      if (transport === 'virtualmouse') {
+        await virtualMouseInput('scroll', { notches })
+        return transport
+      }
+      if (transport === 'sendinput') {
+        await desktop('scroll', { Amount: notches })
+        return transport
+      }
+      throw new ComputerUseError(`未知的输入传输：${transport}`)
+    } catch (error) {
+      failures.push(`${transport}: ${message(error)}`)
+    }
+  }
+  throw new ComputerUseError(`所有能滚轮的传输都失败：${failures.join(' | ')}`)
 }
 
 /**
@@ -141,24 +204,248 @@ export function createMouseActions(config, logger) {
         at = await movePointer(x, y, args.transport)
       }
 
-      const order = args.transport ? [args.transport] : TRANSPORT_PREFERENCE.mouse
-      const failures = []
-      for (const transport of order) {
+      const transport = await scrollOnce(notches, args.transport)
+      return { action: 'scroll', notches, at, transport }
+    },
+
+    /**
+     * Scroll the view under the pointer one step at a time until a label or a picture appears in the
+     * watched rectangle, or until the rectangle stops changing.
+     *
+     * The loop is explicit because the distance is not the plugin's to decide: one wheel notification
+     * carries a delta, and the application turns that into however much movement it wants. So this
+     * action measures rather than assumes — every step is captured, searched, and compared with the
+     * frame before it, and a rectangle that did not change is the end of the list, reported as such
+     * instead of being scrolled again. The matching is the same two channels `computer_locate` offers:
+     * OCR text and template correlation, run over one capture so both see the same pixels.
+     *
+     * It never clicks: what was found is returned as a screen coordinate with its evidence, and the
+     * decision to click it stays with the caller.
+     *
+     * @param {object} args - the tool arguments.
+     * @param {object} context - the tool context.
+     * @returns {Promise<object>} the hit, the stop reason, and the per-step trail.
+     */
+    async scroll_to(args, context) {
+      const needles = (Array.isArray(args.needle) ? args.needle : args.needle === undefined || args.needle === null ? [] : [args.needle]).filter(
+        (needle) => typeof needle === 'string' && needle.trim() !== '',
+      )
+      const templateArg = typeof args.template === 'string' ? args.template.trim() : ''
+      if (needles.length === 0 && templateArg === '') {
+        throw new ComputerUseError('computer_mouse scroll_to: 需要 "needle"（要找的文字）或 "template"（要找的图片）。')
+      }
+
+      // Everything that can be refused from the arguments alone is refused here, before a capture, so
+      // a malformed call costs nothing and cannot leave the desktop scrolled somewhere unexpected.
+      const region = parseRegion(args.region)
+      if (region !== null && args.handle !== undefined) {
+        throw new ComputerUseError('computer_mouse scroll_to: 请二选一：handle（整窗）或 region（屏幕区域）。')
+      }
+      if (region === null && args.handle === undefined) {
+        throw new ComputerUseError(
+          'computer_mouse scroll_to: 需要 "region"（盯着看的屏幕区域）或 "handle"（整窗）。没有它就只能滚，说不出滚到哪、也判断不了有没有滚到底。',
+        )
+      }
+      const handle = args.handle === undefined ? null : Number(args.handle)
+      if (handle !== null && (!Number.isFinite(handle) || handle <= 0)) {
+        throw new ComputerUseError('computer_mouse scroll_to: "handle" 必须是正整数窗口句柄。')
+      }
+
+      const step = args.step === undefined || args.step === null ? -1 : Math.round(requireNumber(args.step, '"step"'))
+      if (step === 0) throw new ComputerUseError('computer_mouse scroll_to: "step" 不能是 0。')
+
+      const maxSteps =
+        args.maxSteps === undefined || args.maxSteps === null ? DEFAULT_SCROLL_TO_STEPS : Math.round(requireNumber(args.maxSteps, '"maxSteps"'))
+      if (maxSteps < 1 || maxSteps > MAX_SCROLL_TO_STEPS) {
+        throw new ComputerUseError(`computer_mouse scroll_to: "maxSteps" 要在 1..${MAX_SCROLL_TO_STEPS} 之间。`)
+      }
+
+      const noChangePixels =
+        args.noChangePixels === undefined || args.noChangePixels === null
+          ? DEFAULT_NO_CHANGE_PIXELS
+          : Math.round(requireNumber(args.noChangePixels, '"noChangePixels"'))
+      if (noChangePixels < 0) throw new ComputerUseError('computer_mouse scroll_to: "noChangePixels" 不能是负数。')
+
+      const minScore = args.minScore === undefined || args.minScore === null ? DEFAULT_MIN_SCORE : requireNumber(args.minScore, '"minScore"')
+      if (minScore < 0 || minScore > 1) throw new ComputerUseError('computer_mouse scroll_to: "minScore" 要在 0..1 之间。')
+
+      const engine = typeof args.engine === 'string' && args.engine !== '' ? args.engine : null
+      if (engine !== null && !['auto', 'local', 'winrt'].includes(engine)) {
+        throw new ComputerUseError('computer_mouse scroll_to: "engine" 只能是 auto、local 或 winrt。')
+      }
+
+      // A scale that cannot be searched over would otherwise surface in the middle of the loop, after
+      // the pointer had been parked and frames taken: it is knowable from the arguments, so it is
+      // refused with them.
+      if (args.imageScale !== undefined && args.imageScale !== null) {
         try {
-          if (transport === 'virtualmouse') {
-            await virtualMouseInput('scroll', { notches })
-            return { action: 'scroll', notches, at, transport }
-          }
-          if (transport === 'sendinput') {
-            await desktop('scroll', { Amount: notches })
-            return { action: 'scroll', notches, at, transport }
-          }
-          throw new ComputerUseError(`未知的输入传输：${transport}`)
+          normaliseScales(args.imageScale)
         } catch (error) {
-          failures.push(`${transport}: ${message(error)}`)
+          throw new ComputerUseError(`computer_mouse scroll_to: "imageScale" 不可用：${message(error)}`)
         }
       }
-      throw new ComputerUseError(`所有能滚轮的传输都失败：${failures.join(' | ')}`)
+
+      const templatePath = templateArg === '' ? null : resolve(context.cwd, templateArg)
+      let templateImage = null
+      if (templatePath !== null) {
+        try {
+          templateImage = readPngFile(templatePath)
+        } catch (error) {
+          throw new ComputerUseError(`computer_mouse scroll_to: 读不出模板图 ${templatePath}：${message(error)}`)
+        }
+      }
+
+      // A wheel goes to whatever is under the pointer, so the pointer is put where this action is
+      // looking before anything moves: an explicit `at`, else the middle of the named window, else
+      // the middle of the named rectangle. Watching one rectangle while scrolling another would be a
+      // loop that reads correctly and means nothing.
+      let at = null
+      if (args.at !== undefined && args.at !== null) {
+        at = await movePointer(requireNumber(args.at.x, '"at.x"'), requireNumber(args.at.y, '"at.y"'), args.transport)
+      } else {
+        let box = region
+        if (box === null) {
+          const location = await windowByHandle(handle)
+          if (location === null) throw new ComputerUseError(`computer_mouse scroll_to: 找不到窗口句柄 ${handle}。`)
+          box = { x: Number(location.x ?? 0), y: Number(location.y ?? 0), width: Number(location.width ?? 0), height: Number(location.height ?? 0) }
+        }
+        at = await movePointer(box.x + Math.round(box.width / 2), box.y + Math.round(box.height / 2), args.transport)
+      }
+
+      const startedAt = Date.now()
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const captureOptions = region !== null ? { region } : { handle }
+      const readOptions = {
+        scale: args.scale ?? config.ocr.scale,
+        language: typeof args.language === 'string' && args.language !== '' ? args.language : config.ocr.language,
+        timeoutMs: config.ocr.timeoutMs,
+      }
+      if (typeof args.engine === 'string' && args.engine !== '') readOptions.engine = args.engine
+
+      const trail = []
+      let previous = null
+      let steps = 0
+      let transport = null
+      let stopped = 'max-steps'
+      let hit = null
+      let matches = []
+      let frame = null
+
+      for (let index = 0; index <= maxSteps; index += 1) {
+        const shotPath = join(config.screenshotDir, `scroll-to-${stamp}-${String(index).padStart(2, '0')}.png`)
+        const shot = await capture(shotPath, captureOptions)
+        const image = readPngFile(shot.path)
+        frame = shot.path
+        const originX = Number(shot.x ?? 0)
+        const originY = Number(shot.y ?? 0)
+        // The measurement that makes the loop honest: did the last wheel step actually move anything?
+        const change = previous === null ? null : difference(previous, image)
+
+        const textMatches =
+          needles.length === 0
+            ? []
+            : findLines((await recogniseImage(shot.path, readOptions)).lines, needles, { match: args.exact === true ? 'exact' : 'contains' }).map((match) => ({
+                kind: 'text',
+                needle: match.needle,
+                text: match.text,
+                score: match.score ?? null,
+                left: originX + match.x,
+                top: originY + match.y,
+                width: match.width,
+                height: match.height,
+                x: originX + match.center.x,
+                y: originY + match.center.y,
+              }))
+
+        const imageMatches =
+          templateImage === null
+            ? []
+            : matchTemplate(image, templateImage, { minScore, scales: args.imageScale }).matches.map((match) => ({
+                kind: 'image',
+                image: { x: match.pixel.x, y: match.pixel.y, width: match.width, height: match.height },
+                score: match.score,
+                difference: match.difference,
+                scale: match.scale,
+                left: originX + match.pixel.x,
+                top: originY + match.pixel.y,
+                width: match.width,
+                height: match.height,
+                x: originX + Math.round(match.pixel.x + match.width / 2),
+                y: originY + Math.round(match.pixel.y + match.height / 2),
+              }))
+
+        trail.push({
+          step: index,
+          shot: shot.path,
+          changedPixels: change === null ? null : change.changed,
+          textHits: textMatches.length,
+          imageHits: imageMatches.length,
+        })
+
+        if (textMatches.length > 0 || imageMatches.length > 0) {
+          // A text hit wins when both channels hit, and the choice is stated rather than implied.
+          matches = textMatches.length > 0 ? textMatches : imageMatches
+          hit = { ...matches[0], channel: textMatches.length > 0 ? 'text' : 'image' }
+          stopped = 'found'
+          break
+        }
+
+        if (change !== null && change.changed <= noChangePixels) {
+          stopped = 'no-change'
+          break
+        }
+
+        if (index === maxSteps) {
+          stopped = 'max-steps'
+          break
+        }
+
+        transport = await scrollOnce(step, args.transport)
+        steps += 1
+        previous = image
+      }
+
+      let marked = null
+      if (stopped === 'found' && hit.channel === 'image' && args.mark !== false) {
+        marked = frame.replace(/\.png$/i, '') + '-match.png'
+        try {
+          writePngFile(
+            marked,
+            annotateMatches(readPngFile(frame), matches.map((match) => match.image)),
+          )
+        } catch {
+          marked = null
+        }
+      }
+
+      logger.info(`computer-use: scroll_to 滚了 ${steps} 格（${stopped}），每格变化像素 ${trail.map((entry) => entry.changedPixels).join(', ')}`)
+
+      return {
+        action: 'scroll_to',
+        found: stopped === 'found',
+        hit,
+        matches,
+        stopped,
+        steps,
+        notchesSent: steps * step,
+        step,
+        noChangePixels,
+        minScore,
+        at,
+        region,
+        handle,
+        transport,
+        frame,
+        marked,
+        trail,
+        elapsedMs: Date.now() - startedAt,
+        note:
+          stopped === 'found'
+            ? 'x/y 是命中点在屏幕上的坐标，没有点击——点不点由调用者决定。trail 记着每一步的截图与变化像素数，结论可以复算。'
+            : stopped === 'no-change'
+              ? `滚了 ${steps} 格之后这个区域不再变化：要么到头了，要么滚轮根本没落在这个区域上（检查 at 或指针位置）。每格变化像素数在 trail 里。`
+              : `滚满 ${maxSteps} 格仍未命中，画面也一直在变：目标可能在更远的地方，或者这个区域不是那个滚动容器。`,
+      }
     },
   }
 }
