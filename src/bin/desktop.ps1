@@ -246,36 +246,39 @@ public static class Desktop {
         return info.xHotspot + "," + info.yHotspot;
     }
 
-    /// Draw the system arrow into a bitmap whose origin is the captured region's top-left.
+    /// Draw a symmetric reference mark into a bitmap whose origin is the captured region's top-left.
     ///
     /// `x,y` are screen coordinates, so the mark lands at the same point the pointer occupies: the
     /// difference between this capture and a clean one is a picture of where the pointer is *as the
-    /// capture pipeline sees it*. The hot spot is subtracted because the arrow's bitmap starts at the
-    /// pixel before its tip.
+    /// capture pipeline sees it*.
+    ///
+    /// The mark is a square centred on the point, not the system arrow. That is deliberate and it is a
+    /// correction: the arrow is drawn from its hot spot, but its *shape* is not symmetric about it — the
+    /// tip sits at the top-left corner and the body extends right and down — so the centroid of the
+    /// changed pixels lands about (5.5, 12) px away from the point that was asked for. Calibration
+    /// measures that centroid, so with the arrow the measurement reported a capture-origin error that
+    /// was really the arrow's own asymmetry: (5.56, 12.14) px, unchanged by capture path, which is what
+    /// gave it away. An odd-sided square has its centroid on the point, so what calibration reports is
+    /// the pipeline and nothing else.
     ///
     /// CopyFromScreen does not include the cursor at all, which is exactly why this is drawn: a reference
     /// mark whose position is known independently of the picture is what makes the measurement a
     /// comparison rather than a guess.
     public static bool CursorInto(System.Drawing.Bitmap bitmap, int screenX, int screenY, int originX, int originY) {
-        IntPtr cursor = LoadCursor(IntPtr.Zero, new IntPtr(32512));
-        if (cursor == IntPtr.Zero) return false;
-        int hotX = 0;
-        int hotY = 0;
-        ICONINFO info;
-        if (GetIconInfo(cursor, out info)) {
-            hotX = info.xHotspot;
-            hotY = info.yHotspot;
-            if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
-            if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
-        }
+        int cx = screenX - originX;
+        int cy = screenY - originY;
+        // Fully outside the picture: nothing was drawn, and saying so is better than reporting a capture
+        // as marked when it is not.
+        if (cx < 0 || cy < 0 || cx >= bitmap.Width || cy >= bitmap.Height) return false;
+        const int radius = 8; // 17x17: odd, so one pixel is the centre and the centroid is the point itself
         var graphics = System.Drawing.Graphics.FromImage(bitmap);
         try {
-            IntPtr hdc = graphics.GetHdc();
-            try {
-                return DrawIcon(hdc, screenX - originX - hotX, screenY - originY - hotY, cursor);
-            } finally {
-                graphics.ReleaseHdc(hdc);
+            using (var fill = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 0, 255)))
+            using (var edge = new System.Drawing.Pen(System.Drawing.Color.Black, 1)) {
+                graphics.FillRectangle(fill, cx - radius, cy - radius, radius * 2 + 1, radius * 2 + 1);
+                graphics.DrawRectangle(edge, cx - radius, cy - radius, radius * 2, radius * 2);
             }
+            return true;
         } finally {
             graphics.Dispose();
         }

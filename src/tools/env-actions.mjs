@@ -28,12 +28,42 @@ import {
   virtualMouseAvailable,
 } from '../core/index.mjs'
 import { measureImageMapping, measureWindowCapture } from '../core/calibrate.mjs'
-import { buildPixelSpace, imageRectToPointer, imageToPointer, pointerToImage, sameDesktop } from '../core/space.mjs'
+import { buildPixelSpace, imageRectToPointer, imageToPointer, monitorsFromReport, pointerToImage, sameDesktop } from '../core/space.mjs'
 import { sharedHomeState } from '../core/home.mjs'
 import { ocrEngineStatus } from '../core/ocr.mjs'
 import { detectorState } from '../core/detector.mjs'
 import { windowByHandle } from '../core/automation.mjs'
 import { ComputerUseError } from './shared.mjs'
+
+/**
+ * Make a measured result safe to hand back through JSON, without hiding a failed measurement.
+ *
+ * `-0` is the trap here and it is not theoretical. `JSON.stringify(-0)` returns `"0"`, so an object that
+ * holds `-0` comes back holding `+0`, and a caller that checks the value survived the round trip rejects
+ * the whole result as "not lossless JSON". Calibration produces `-0` by arithmetic: `Number((-0.001).toFixed(2))`
+ * is `-0`, so the moment a measured offset is exactly zero — which is what a correct capture path
+ * produces — the sign of that zero depends on which side the rounding approached from.
+ *
+ * Only `-0` is rewritten. `NaN` and `Infinity` are left alone on purpose: those mean the measurement
+ * failed, and making them serialisable would turn "the calibration did not work" into a number the caller
+ * would use.
+ *
+ * @param {*} value - anything that will be returned from a tool.
+ * @returns {*} the same shape, with every `-0` replaced by `0`.
+ */
+export function toJsonSafe(value) {
+  if (typeof value === 'number') return Object.is(value, -0) ? 0 : value
+  if (Array.isArray(value)) return value.map(toJsonSafe)
+  if (value !== null && typeof value === 'object') {
+    const out = {}
+    for (const key of Object.keys(value)) {
+      if (typeof value[key] === 'function' || value[key] === undefined) continue
+      out[key] = toJsonSafe(value[key])
+    }
+    return out
+  }
+  return value
+}
 
 /**
  * The coordinate space measured by `calibrate`, for the rest of the process to use.
@@ -443,6 +473,10 @@ export function createEnvActions(config, logger) {
      */
     async dpi() {
       const raw = await spaceReport()
+      const aware = typeof raw.awareness === 'string' && raw.awareness !== '' && raw.awareness !== 'unaware'
+      // Handed in rather than left to default: without it the model reported no monitors at all, while
+      // `computer_screen {action:"structure"}` reported one for the same desktop. One fact, one answer.
+      const monitors = monitorsFromReport(raw)
       const space = buildPixelSpace({
         awareness: raw.awareness,
         physical: {
@@ -459,6 +493,7 @@ export function createEnvActions(config, logger) {
         },
         systemDpi: raw.deviceCapsDpi ?? raw.systemDpi,
         logicalDpi: 96,
+        monitors,
       })
 
       const implications = []
@@ -487,7 +522,14 @@ export function createEnvActions(config, logger) {
         applied: raw.applied ?? null,
         systemDpi: raw.systemDpi ?? null,
         deviceCapsDpi: raw.deviceCapsDpi ?? null,
-        logical: { x: raw.logicalX ?? 0, y: raw.logicalY ?? 0, width: raw.logicalWidth, height: raw.logicalHeight },
+        // The logical view is a space an unaware process is put in. When this process is aware there is
+        // no such view, so reporting one here (with logicalDpi 96 next to physicalDpi 120, and a size
+        // identical to the physical one) described a space nothing was in. Null says that outright.
+        logical: aware ? null : { x: raw.logicalX ?? 0, y: raw.logicalY ?? 0, width: raw.logicalWidth, height: raw.logicalHeight },
+        logicalDpi: aware ? null : 96,
+        // The display's ratio, not the process's: 1.25 with the pointer space still 1:1 is the whole
+        // point of separating them.
+        displayScale: space.displayScale,
         physical: { width: raw.deviceCapsWidth, height: raw.deviceCapsHeight },
         capture: { width: raw.captureWidth, height: raw.captureHeight, error: raw.captureError ?? null },
         scale: { x: space.physicalScaleX, y: space.physicalScaleY },
@@ -588,15 +630,20 @@ export function createEnvActions(config, logger) {
           verdict.push(`位图被缩放了 ${measured.scale.x}x / ${measured.scale.y}y，图片距离要先乘这个比例。`)
         }
 
-        return {
+        // `cleanup` is a function and cannot cross a JSON boundary, and an explicit `undefined` key does
+        // not either: `JSON.stringify` drops it, so the object that came back was not the object that
+        // went out, and the caller rejected the whole result as "not lossless JSON". Removing the key
+        // is the fix; keeping it with an undefined value is not.
+        const { cleanup: discardedCleanup, ...measuredFields } = measured
+        void discardedCleanup
+        return toJsonSafe({
           action: 'calibrate',
           capture: 'window',
-          ...measured,
-          cleanup: undefined,
+          ...measuredFields,
           screenshotsRemoved: removed,
           verdict,
           note: '本动作移动了真实指针（每个探针一次，测完复位），并写了两张窗口截图，默认删除。',
-        }
+        })
       }
 
       const result = await measureImageMapping({
@@ -644,10 +691,13 @@ export function createEnvActions(config, logger) {
         verdict.push('已记录本次标定：computer_screen {action:"structure"} 在同样的截图尺寸下会直接用它。')
       }
 
-      return {
+      // Same reason as the window branch above: a function or an undefined-valued key does not survive
+      // serialisation, and the caller checks that it does.
+      const { cleanup: discardedResultCleanup, ...resultFields } = result
+      void discardedResultCleanup
+      return toJsonSafe({
         action: 'calibrate',
-        ...result,
-        cleanup: undefined,
+        ...resultFields,
         screenshotsRemoved: removed,
         area: area ?? { x: space.logical.x, y: space.logical.y, width: space.logical.width, height: space.logical.height },
         verdict,
@@ -655,7 +705,7 @@ export function createEnvActions(config, logger) {
         note:
           '本动作移动了真实指针（每个探针一次，测完复位），并为每个探针写了两张截图，' +
           '默认删除。keepScreenshots:true 会留下它们，供人看这次测量是怎么得出的。',
-      }
+      })
     },
   }
 }
