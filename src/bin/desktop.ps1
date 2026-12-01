@@ -1,4 +1,4 @@
-﻿# Desktop input primitives for the computer-use plugin.
+# Desktop input primitives for the computer-use plugin.
 #
 # Windows only. Every action is a single command so the caller can record exactly what
 # was done, and so a failure names the step that failed rather than a batch.
@@ -183,6 +183,15 @@ public static class Desktop {
     [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    /// Ask the window itself to render into a DC, instead of copying whatever the screen shows there.
+    ///
+    /// This is the only way to read a window's real content when the screen does not hold it: an
+    /// occluded window, a window partly past the edge of the desktop, and a desktop whose screen DC is
+    /// being served from a cached surface all look identical through CopyFromScreen (which copies the
+    /// desktop, not the window), and all three come back correct through this call. PW_RENDERFULLCONTENT
+    /// (2) is what makes it work for windows that draw through DWM composition; without it those come
+    /// back black.
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int index);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
@@ -887,13 +896,15 @@ switch ($Action) {
 
   'screenshot' {
     if (-not $Path) { throw 'screenshot needs -Path' }
+    $windowHandle = [IntPtr]::Zero
     if ($Region) {
       $parts = $Region.Split(',')
       $x = [int]$parts[0]; $y = [int]$parts[1]; $w = [int]$parts[2]; $h = [int]$parts[3]
     } elseif ($X -ne [int]::MinValue) {
       # A window handle was passed: capture exactly that window's frame, so the shot holds the
       # application and nothing of whatever happens to be stacked around it.
-      $rect = [Desktop]::RectOf([IntPtr][long]$X)
+      $windowHandle = [IntPtr][long]$X
+      $rect = [Desktop]::RectOf($windowHandle)
       if ($rect -eq '') { throw "could not read the bounds of window $X" }
       $parts = $rect.Split(',')
       $x = [int]$parts[0]; $y = [int]$parts[1]; $w = [int]$parts[2]; $h = [int]$parts[3]
@@ -905,7 +916,25 @@ switch ($Action) {
     if ($w -le 0 -or $h -le 0) { throw "window has no area: ${w}x${h}" }
     $bmp = New-Object System.Drawing.Bitmap($w, $h)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    # A handle names a *window*; the rectangle was only ever a way to find it. So ask the window to
+    # render itself rather than copying the desktop at that rectangle -- the two agree only while the
+    # window is fully on screen and nothing covers it, and the failure when they do not is silent
+    # (the shot is a plausible picture of something else). Falls back to the copy, and reports which
+    # one happened, because comparing pixels across shots needs to know which it got.
+    $method = 'copyfromscreen'
+    if ($windowHandle -ne [IntPtr]::Zero) {
+      $hdc = $g.GetHdc()
+      try {
+        if ([Desktop]::PrintWindow($windowHandle, $hdc, 2)) { $method = 'printwindow' }
+      } catch {
+        $method = 'copyfromscreen'
+      } finally {
+        $g.ReleaseHdc($hdc)
+      }
+    }
+    if ($method -ne 'printwindow') {
+      $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    }
     $g.Dispose()
 
     # An optional reference mark at the pointer's own position. CopyFromScreen never draws the cursor,
@@ -932,6 +961,7 @@ switch ($Action) {
       width = $w
       height = $h
       bytes = (Get-Item $Path).Length
+      method = $method
       drawCursor = [bool]$DrawCursor
       cursorDrawn = $cursorDrawn
       cursorHotspot = $cursorHotspot
