@@ -20,7 +20,7 @@ import { detectorState, detectImage } from '../core/detector.mjs'
 import { normaliseScales } from '../core/match.mjs'
 import { APPEARANCE_KINDS } from '../core/vision.mjs'
 import { closeEngine, ocrEngineStatus, parseRegion, recogniseImage } from '../core/ocr.mjs'
-import { buildPixelSpace } from '../core/space.mjs'
+import { buildPixelSpace, monitorsFromReport } from '../core/space.mjs'
 import { structureCapture } from '../core/structure.mjs'
 import { ComputerUseError } from './shared.mjs'
 import { readMeasuredSpace } from './env-actions.mjs'
@@ -122,36 +122,7 @@ export function parseTemplates(value, cwd) {
  * @returns {object} the desktop model.
  */
 export function pixelSpaceFromReport(raw) {
-  const monitors = []
-  for (const entry of raw.monitors ?? []) {
-    let parsed = entry
-    if (typeof entry === 'string') {
-      try {
-        parsed = JSON.parse(entry)
-      } catch {
-        continue
-      }
-    }
-    if (parsed === null || typeof parsed !== 'object') continue
-    const dpi = Number(parsed.dpi) > 0 ? Number(parsed.dpi) : null
-    const scale = dpi === null ? 1 : dpi / 96
-    monitors.push({
-      primary: parsed.primary === true,
-      logical: {
-        x: parsed.logicalX ?? 0,
-        y: parsed.logicalY ?? 0,
-        width: parsed.logicalWidth ?? 0,
-        height: parsed.logicalHeight ?? 0,
-      },
-      physical: {
-        x: Math.round((parsed.logicalX ?? 0) * scale),
-        y: Math.round((parsed.logicalY ?? 0) * scale),
-        width: Math.round((parsed.logicalWidth ?? 0) * scale),
-        height: Math.round((parsed.logicalHeight ?? 0) * scale),
-      },
-      dpi,
-    })
-  }
+  const monitors = monitorsFromReport(raw)
 
   return buildPixelSpace({
     awareness: raw.awareness,
