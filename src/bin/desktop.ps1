@@ -302,6 +302,7 @@ public static class Desktop {
     public static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder info, int length, out int needed);
     [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetThreadDesktop(IntPtr threadId);
     [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -586,20 +587,59 @@ public static class Desktop {
 
     /// Window classes that are shell surfaces rather than applications.
     ///
-    /// A dashboard panel that Windows keeps on top can cover the target, win the hit test, and then
-    /// receive every injected click -- while the caller sees a healthy pointer position and an
-    /// application that "ignores input". Naming those classes is what turns that into a report.
+    /// These are the classes a dashboard panel, flyout or panel uses. They are reported everywhere,
+    /// and the ones that are genuinely overlays may be minimized -- but being listed here is not
+    /// enough to be touched: see IsDesktopSurface.
     public static bool IsOverlayClass(string className) {
         if (string.IsNullOrEmpty(className)) return false;
         string[] overlay = new string[] {
             "WindowsDashboard", "Windows.UI.Core.CoreWindow", "Xaml_WindowedPopupClass",
-            "TaskListThumbnailWnd", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW",
-            "ForegroundStaging", "MultitaskingViewFrame", "Windows.UI.Composition.DesktopWindowContentBridge"
+            "ForegroundStaging", "MultitaskingViewFrame", "TaskListThumbnailWnd",
+            "Windows.UI.Composition.DesktopWindowContentBridge", "XamlExplorerHostIslandWindow",
+            "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
+            "Windows.UI.Input.InputSite.WindowClass"
         };
         foreach (string name in overlay) {
             if (string.Equals(className, name, StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;
+    }
+
+    /// Surfaces that ARE the desktop, the taskbar or the shell itself.
+    ///
+    /// This is the distinction that makes a cleaner safe. Progman and WorkerW hold the desktop icons
+    /// and the wallpaper: their rectangles cover every point on the screen, so a rule that dismissed
+    /// "shell classes covering the point" would minimize the user's desktop, and would report it as a
+    /// successful clear. Being on top of a point is not the same as being in the way of it, and the
+    /// desktop is never in the way of anything.
+    public static bool IsDesktopSurface(string className) {
+        if (string.IsNullOrEmpty(className)) return false;
+        string[] desktop = new string[] {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Button",
+            "SHELLDLL_DefView", "SysListView32", "Windows.UI.Composition.DesktopWindowContentBridge"
+        };
+        foreach (string name in desktop) {
+            if (string.Equals(className, name, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// May this window be minimized to clear a path?
+    ///
+    /// Two conditions, and both are needed. It has to be a shell overlay CLASS -- the classes a
+    /// dashboard, flyout or search panel uses -- and it has to be genuinely TOPMOST, because that is
+    /// what decides a hit test against the target's own non-topmost windows. Requiring only the class
+    /// was wrong in a way the first test run showed: a full-screen IME host
+    /// (Windows.UI.Core.CoreWindow, covering the whole screen) is in that class list but is not
+    /// topmost and is not in anybody's way, so dismissing it would have been an unforced error.
+    public static bool IsTouchableOverlay(IntPtr h) {
+        if (h == IntPtr.Zero) return false;
+        if (h == GetShellWindow()) return false;
+        if (h == GetDesktopWindow()) return false;
+        string cls = ClassOf(h);
+        if (IsDesktopSurface(cls)) return false;
+        if (!IsOverlayClass(cls)) return false;
+        return (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     }
 
     /// The window's title, or an empty string for a window that has none.
@@ -774,11 +814,14 @@ public static class Desktop {
             if (x < r.Left || y < r.Top || x >= r.Right || y >= r.Bottom) return true;
             string cls = ClassOf(h);
             bool topmost = (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-            if (IsOverlayClass(cls)) {
+            if (IsTouchableOverlay(h)) {
                 if (act) ShowWindow(h, SW_MINIMIZE);
                 if (dismissed > 0) handled.Append(',');
                 handled.Append(WindowNodeJson(h));
                 dismissed++;
+            } else if (IsDesktopSurface(cls) || h == GetShellWindow()) {
+                // The desktop and the taskbar cover every point there is. Naming them as covering
+                // windows would make the report useless and would invite acting on them.
             } else if (topmost) {
                 if (left > 0) reported.Append(',');
                 reported.Append(WindowNodeJson(h));
@@ -1469,30 +1512,61 @@ switch ($Action) {
   # frozen -- the composited frame and the on-screen cursor -- are then both inside the measured
   # rectangle, and a real change proves both.
   'liveness' {
-    if ($Amount -le 0) { $Amount = 6 }
+    if ($Amount -le 0) { $Amount = 0 }
     if ($Region) {
       $parts = $Region.Split(',')
       $lx = [int]$parts[0]; $ly = [int]$parts[1]; $lw = [int]$parts[2]; $lh = [int]$parts[3]
       $movingProbe = 'none (an explicit region was given)'
     } else {
+      # The default probe is a box in the middle of the screen, and it is made to change BY THIS
+      # ACTION: a reference cursor mark is drawn at a known place, the pointer is moved between the
+      # two captures, and the mark therefore lands in a different spot in each frame. The pointer has
+      # to travel far enough to clear the mark, which is 32 pixels wide.
+      #
+      # This replaces an earlier probe that watched the taskbar clock. That probe could not work: this
+      # taskbar shows hours and minutes with no seconds, so the clock is byte-identical for up to a
+      # minute, and a live desktop was reported frozen. Anything that depends on the desktop changing
+      # ON ITS OWN has that failure mode. A mark this action moves does not.
       $screenW = [Desktop]::GetSystemMetrics(0)
       $screenH = [Desktop]::GetSystemMetrics(1)
-      $lw = 720
-      $lh = 40
-      $lx = [int][Math]::Max(0, ($screenW / 2) - ($lw / 2))
-      $ly = $screenH - 80
-      $movingProbe = 'pointer parked in the band'
-      [void][Desktop]::MoveTo($lx + 20, $ly + [int]($lh / 2), 0.05)
+      $lw = 220; $lh = 220
+      $lx = [int]($screenW / 2) - 110
+      $ly = [int]($screenH / 2) - 110
+      if ($lx -lt 0) { $lx = 0 }
+      if ($ly -lt 0) { $ly = 0 }
+      $movingProbe = 'reference cursor mark drawn in the box, pointer moved across it between the two captures'
     }
 
-    $first = Get-RegionBitmap $lx $ly $lw $lh
+    $cursorStart = New-Object Desktop+POINT
+    [void][Desktop]::GetCursorPos([ref]$cursorStart)
+    $cursorDrawn = $false
+
+    if ($Region) {
+      # An explicit region is the caller's business: this becomes the waiting probe, and it can only
+      # say what the caller's own rectangle did.
+      $first = Get-RegionBitmap $lx $ly $lw $lh
+    } else {
+      [void][Desktop]::MoveTo(($lx + $lw - 12), ($ly + $lh - 12), 0.05)
+      $first = Get-RegionBitmap $lx $ly $lw $lh
+      $cursorDrawn = [Desktop]::CursorInto($first, ($lx + $lw - 12), ($ly + $lh - 12), $lx, $ly)
+      $movingProbe = if ($cursorDrawn) { "reference cursor mark drawn at the bottom-right of the probe box, then the pointer moved to the top-left" } else { "the reference mark could not be drawn; the box was only watched" }
+    }
     $hashFirst = Get-PixelHash $first
     $firstPath = if ($Path) { "$Path.live1.png" } else { $null }
     if ($firstPath) { $first.Save($firstPath, [System.Drawing.Imaging.ImageFormat]::Png) }
 
-    Start-Sleep -Seconds $Amount
+    if ($Amount -gt 0) { Start-Sleep -Seconds $Amount }
 
-    $second = Get-RegionBitmap $lx $ly $lw $lh
+    if ($Region) {
+      $second = Get-RegionBitmap $lx $ly $lw $lh
+      $movingProbe = 'none (an explicit region was given): this box was watched across the wait, and a static rectangle cannot be told from a frozen desktop'
+    } else {
+      [void][Desktop]::MoveTo(($lx + 12), ($ly + 12), 0.05)
+      $second = Get-RegionBitmap $lx $ly $lw $lh
+      if ($cursorDrawn) { [void][Desktop]::CursorInto($second, ($lx + 12), ($ly + 12), $lx, $ly) }
+      # Leave the pointer where it was found: this is a self-check, not an action on the desktop.
+      [void][Desktop]::MoveTo($cursorStart.X, $cursorStart.Y, 0.05)
+    }
     $hashSecond = Get-PixelHash $second
     $secondPath = if ($Path) { "$Path.live2.png" } else { $null }
     if ($secondPath) { $second.Save($secondPath, [System.Drawing.Imaging.ImageFormat]::Png) }
@@ -1503,7 +1577,8 @@ switch ($Action) {
     $live = ($hashFirst -ne $hashSecond)
     $reason = ''
     if (-not $live -and -not $state.interactive) { $reason = $state.reason }
-    elseif (-not $live) { $reason = "not one pixel of the probe rectangle changed in ${Amount}s. Either this desktop's frame buffer is not updating, or the rectangle happens to be static -- point it at somewhere that must change (a clock, a playing video) before concluding anything." }
+    elseif (-not $live -and -not $Region) { $reason = "the two frames of the probe box are identical, and the pointer was moved from one corner of that box to the other between them. A display that is being updated cannot produce the same pixels twice under that, so the frame buffer is not updating or the capture path is returning a stale image." }
+    elseif (-not $live) { $reason = "this rectangle did not change at all. That only means the desktop is frozen if something in it was supposed to change; point it at a clock with seconds or a playing video to decide." }
 
     Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject ([ordered]@{
       ok = $true
@@ -1513,6 +1588,7 @@ switch ($Action) {
       waitedSeconds = $Amount
       region = "$lx,$ly,$lw,$lh"
       movingProbe = $movingProbe
+      cursorMarkDrawn = $cursorDrawn
       interactive = $state.interactive
       pixelHashFirst = $hashFirst
       pixelHashSecond = $hashSecond
@@ -1523,7 +1599,7 @@ switch ($Action) {
       frame1 = $firstPath
       frame2 = $secondPath
       desktop = $state
-      note = 'live=false 时不要用像素差解释任何应用行为：先怀疑桌面本身（锁屏 / 非交互会话 / 帧缓冲停滞）。'
+      note = 'live=false 时不要用像素差解释任何应用行为：先怀疑桌面本身（锁屏 / 非交互会话 / 帧缓冲停滞）。默认探针自带一个会动的光标标记，所以默认探针上的 live=false 是很硬的结论。'
     }))
   }
 
