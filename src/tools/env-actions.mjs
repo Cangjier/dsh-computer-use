@@ -8,7 +8,8 @@
  *
  * @module computer-use/tools/env-actions
  */
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   DESKTOP_SCRIPT,
   INPUT_TRANSPORTS,
@@ -18,7 +19,10 @@ import {
   buildVirtualHidClient,
   buildVirtualHidDriver,
   cursor as readCursor,
-  desktop,
+  // Aliased: one of this module's own actions is called `desktop`, and a bare import of the same name
+  // would be shadowed inside the action table rather than reachable from it.
+  desktop as desktopAction,
+  parseRegion,
   screenshot as capture,
   spaceReport,
   verifyVirtualHidInput,
@@ -63,6 +67,22 @@ export function toJsonSafe(value) {
     return out
   }
   return value
+}
+
+/**
+ * A window handle from a tool argument, or null when none was given.
+ *
+ * Handles arrive as numbers, as numeric strings, and as nothing at all, and a handle of 0 is "no
+ * window" rather than "the window whose handle is zero". Returning null for all of those keeps the
+ * caller from having to distinguish them at every use.
+ *
+ * @param {*} value - the argument as it arrived.
+ * @returns {number|null} a positive integer handle, or null.
+ */
+function optionalHandle(value) {
+  if (value === undefined || value === null || value === '') return null
+  const handle = Number(value)
+  return Number.isFinite(handle) && handle > 0 ? Math.round(handle) : null
 }
 
 /**
@@ -216,17 +236,17 @@ export function createEnvActions(config, logger) {
       let cursor = null
       let foreground = null
       try {
-        screen = await desktop('screen')
+        screen = await desktopAction('screen')
       } catch (error) {
         problems.push(`读取屏幕尺寸失败：${message(error)}`)
       }
       try {
-        cursor = await desktop('cursor')
+        cursor = await desktopAction('cursor')
       } catch (error) {
         problems.push(`读取指针位置失败：${message(error)}`)
       }
       try {
-        foreground = await desktop('foreground')
+        foreground = await desktopAction('foreground')
       } catch (error) {
         problems.push(`读取前台窗口失败：${message(error)}`)
       }
@@ -557,6 +577,278 @@ export function createEnvActions(config, logger) {
     },
 
     /**
+     * Is the desktop this process is looking at the one the user is on?
+     *
+     * Read-only, and it answers the question that has to be answered before "the click did nothing"
+     * is read as an application fault. Two different worlds produce the same reading: on a locked
+     * session the input desktop is `Winlogon`, where injected input is discarded and a capture is of
+     * the lock screen; from a session with no console the frame buffer can be a still image. In both,
+     * a click can be delivered perfectly and change exactly zero pixels.
+     *
+     * @returns {Promise<object>} the desktop facts, with `interactive` and a `reason` when it is false.
+     */
+    async desktop() {
+      const raw = await desktopAction('desktop')
+      return {
+        action: 'desktop',
+        inputDesktop: raw.inputDesktop ?? null,
+        threadDesktop: raw.threadDesktop ?? null,
+        interactive: raw.interactive === true,
+        shellWindow: raw.shellWindow ?? null,
+        foreground: raw.foreground ?? null,
+        // The reason is the product of this action: a bare `false` would leave the caller to guess
+        // between a lock screen, a disconnected session and a helper on another desktop.
+        reason: raw.reason ?? '',
+        note:
+          'interactive=false 时截图与注入输入描述的都是另一个桌面：随后的任何读数（包括像素变化 0%）说的都不是这个应用，' +
+          '先解决会话/锁屏再谈输入。interactive=true 只说明桌面在用户眼前，不代表某个程序的某个控件一定会响应点击。',
+      }
+    },
+
+    /**
+     * Would a click at this point reach the window it is meant for?
+     *
+     * Read-only decomposition of the click precondition, so a caller can ask before acting and get a
+     * named reason instead of discovering the problem as "nothing happened". Two separate facts:
+     * whether the expected window holds the foreground (input goes to whatever does), and whether the
+     * point at those coordinates actually belongs to it (something may be covering it).
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the verdict, with `allow` and a `reason` when it is false.
+     */
+    async click_guard(args = {}) {
+      const x = Number(args.x)
+      const y = Number(args.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new ComputerUseError('computer_env click_guard: 需要 "x" 和 "y"（屏幕坐标）。')
+      }
+      const params = { X: Math.round(x), Y: Math.round(y) }
+      const handle = optionalHandle(args.handle ?? args.expected)
+      if (handle !== null) {
+        params.Text = handle
+        if (args.requireForeground !== false) params.Amount = 1
+      }
+      const raw = await desktopAction('clickguard', params)
+      return {
+        action: 'click_guard',
+        x: Math.round(x),
+        y: Math.round(y),
+        expected: handle,
+        allow: raw.allow === true,
+        reason: raw.reason ?? '',
+        foreground: raw.foreground ?? null,
+        hit: raw.hit ?? null,
+        owner: raw.owner ?? null,
+        expectedWindow: raw.expected ?? null,
+        note:
+          'allow=false 是守卫在工作，不是报错：输入会送给前台窗口，前台不是目标时点下去就打在别人身上。' +
+          'reason 直接说明是前台不对，还是那个坐标属于别的窗口（通常是 TOPMOST 覆盖窗）。',
+      }
+    },
+
+    /**
+     * Is the frame buffer moving at all?
+     *
+     * The check that has to pass before a pixel diff of 0 is read as anything about an application.
+     * The default probe parks the pointer in a narrow band just above the taskbar, where a clock
+     * repaints every second, and covers both layers that can be frozen: the composited frame and the
+     * on-screen cursor. A band that is byte-identical after waiting cannot be a live desktop.
+     *
+     * Read-only apart from moving the pointer into the band, which is what puts the cursor inside the
+     * measured rectangle.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} whether the surface is live, with both hashes and the two frames.
+     */
+    async liveness(args = {}) {
+      const seconds = args.waitSeconds === undefined || args.waitSeconds === null ? 6 : Math.round(Number(args.waitSeconds))
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 120) {
+        throw new ComputerUseError('computer_env liveness: "waitSeconds" 要在 1..120 之间。')
+      }
+      const params = { Amount: seconds }
+      const region = parseRegion(args.region)
+      if (region !== null) params.Region = `${region.x},${region.y},${region.width},${region.height}`
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      params.Path = join(config.screenshotDir, `liveness-${stamp}`)
+      mkdirSync(config.screenshotDir, { recursive: true })
+
+      const raw = await desktopAction('liveness', params, { timeoutMs: 150_000 })
+      return {
+        action: 'liveness',
+        live: raw.live === true,
+        // The reason is the product here: "false" on its own would leave the caller to guess between
+        // a lock screen, a dead session and a probe rectangle that simply happens to be static.
+        reason: raw.reason ?? '',
+        waitedSeconds: raw.waitedSeconds ?? seconds,
+        region: raw.region ?? null,
+        movingProbe: raw.movingProbe ?? null,
+        interactive: raw.interactive === true,
+        pixelHashFirst: raw.pixelHashFirst ?? null,
+        pixelHashSecond: raw.pixelHashSecond ?? null,
+        changedPixels: raw.changedPixels ?? null,
+        total: raw.total ?? null,
+        percentChanged: raw.percentChanged ?? null,
+        frame1: raw.frame1 ?? null,
+        frame2: raw.frame2 ?? null,
+        desktop: raw.desktop ?? null,
+        note:
+          raw.note ??
+          'live=false 时不要用像素差解释任何应用行为：先怀疑桌面本身（锁屏 / 非交互会话 / 帧缓冲停滞）。',
+      }
+    },
+
+    /**
+     * What is standing between a click and its target, and what may be done about it.
+     *
+     * Reports every visible window whose rectangle covers the point, naming the ones that are
+     * privileged to be there. Shell overlay surfaces may be minimized on request; anything else is
+     * reported and never touched, because hiding a stranger's window is a decision this plugin will
+     * not make on the caller's behalf.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the covering windows, and what was done to the ones that may be.
+     */
+    async clear_path(args = {}) {
+      const x = Number(args.x)
+      const y = Number(args.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new ComputerUseError('computer_env clear_path: 需要 "x" 和 "y"（被挡住的屏幕坐标）。')
+      }
+      const params = { X: Math.round(x), Y: Math.round(y) }
+      if (args.act === true) params.Act = []
+      const raw = await desktopAction('clear-path', params, { timeoutMs: 60_000 })
+      const dismissed = Array.isArray(raw.dismissed) ? raw.dismissed : []
+      const reported = Array.isArray(raw.reportedNotTouched) ? raw.reportedNotTouched : []
+      return {
+        action: 'clear_path',
+        requested: { x: Math.round(x), y: Math.round(y) },
+        acted: raw.acted === true,
+        cleared: raw.cleared === true,
+        reason: raw.reason ?? '',
+        dismissedCount: raw.dismissedCount ?? dismissed.length,
+        dismissed,
+        reportedNotTouchedCount: raw.reportedNotTouchedCount ?? reported.length,
+        reportedNotTouched: reported,
+        beforeOwner: raw.beforeOwner ?? null,
+        afterOwner: raw.afterOwner ?? null,
+        note:
+          raw.note ??
+          'dismissed 里是被最小化的 shell 覆盖层（动作是 SW_MINIMIZE）；reportedNotTouched 里是只报告、没动手的窗口。默认只报不处置，act:true 才处置。',
+      }
+    },
+
+    /**
+     * Which window owns a point, and its ancestor chain.
+     *
+     * Read-only. The chain is what distinguishes "the click hit the target", "the click hit something
+     * covering the target", and "the click hit a browser control embedded in the target" — three
+     * readings that look identical when all a caller has is a pixel count of zero.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the hit window, its root, the chain, and what else covers the point.
+     */
+    async point_tree(args = {}) {
+      const x = Number(args.x)
+      const y = Number(args.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new ComputerUseError('computer_env point_tree: 需要 "x" 和 "y"（屏幕坐标）。')
+      }
+      const params = { X: Math.round(x), Y: Math.round(y) }
+      if (args.wide === true) params.Wide = []
+      const raw = await desktopAction('pointtree', params, { timeoutMs: 60_000 })
+      return {
+        action: 'point_tree',
+        x: Math.round(x),
+        y: Math.round(y),
+        hit: raw.hit ?? null,
+        root: raw.root ?? null,
+        chain: Array.isArray(raw.chain) ? raw.chain : [],
+        covering: Array.isArray(raw.covering) ? raw.covering : null,
+        coveringCount: raw.coveringCount ?? null,
+        note: 'hit 是那个坐标上的窗口，root 是它的顶层祖先，chain 是从 hit 到 root 的父链。',
+      }
+    },
+
+    /**
+     * Inject one click and measure whether it produced a visible change.
+     *
+     * The measurement that separates the three readings a bare "0% pixels changed" conflates: a dead
+     * desktop (every capture is a still image), a click that never arrived, and a click that arrived
+     * perfectly at a control that shows nothing. The helper proves the frame buffer is live and that
+     * the click was delivered, reports the foreground before and after, and names a verdict; this
+     * action adds the interval each capture covered and the transport that carried the input.
+     *
+     * This one does inject input -- it is the only `computer_env` action besides `verify_pointer` that
+     * touches the desktop -- so it is asked for by name rather than run as part of a probe.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the verdict, the two captures and the measured difference.
+     */
+    async verify_input(args = {}) {
+      const x = Number(args.x)
+      const y = Number(args.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new ComputerUseError('computer_env verify_input: 需要 "x" 和 "y"（点击的屏幕坐标）。')
+      }
+      const region = parseRegion(args.region)
+      const handle = optionalHandle(args.handle)
+      if (region === null && handle === null) {
+        throw new ComputerUseError(
+          'computer_env verify_input: 需要 "region"（盯着看的屏幕区域）或 "handle"（整窗）。没有它就只有一个百分比，说不出哪里变了。',
+        )
+      }
+      const button = typeof args.button === 'string' && args.button !== '' ? args.button : 'left'
+      if (!['left', 'right', 'middle'].includes(button)) {
+        throw new ComputerUseError('computer_env verify_input: "button" 只能是 left、right 或 middle。')
+      }
+      const gapMs = args.gapMs === undefined || args.gapMs === null ? 60 : Math.round(Number(args.gapMs))
+      if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > 2000) {
+        throw new ComputerUseError('computer_env verify_input: "gapMs" 要在 0..2000 之间（按下与抬起之间的间隔）。')
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const base = join(config.screenshotDir, `verify-input-${stamp}`)
+      mkdirSync(config.screenshotDir, { recursive: true })
+
+      const params = { X: Math.round(x), Y: Math.round(y), Button: button, GapMs: gapMs, Path: base }
+      if (region !== null) {
+        params.Region = `${region.x},${region.y},${region.width},${region.height}`
+      } else {
+        const target = await windowByHandle(handle)
+        if (target === null) throw new ComputerUseError(`computer_env verify_input: 找不到句柄为 ${handle} 的窗口。`)
+        const box = {
+          x: Number(target.x ?? 0),
+          y: Number(target.y ?? 0),
+          width: Number(target.width ?? 0),
+          height: Number(target.height ?? 0),
+        }
+        if (box.width <= 0 || box.height <= 0) throw new ComputerUseError(`computer_env verify_input: 窗口 ${handle} 没有面积，无法比较。`)
+        params.Region = `${box.x},${box.y},${box.width},${box.height}`
+      }
+
+      const raw = await desktopAction('verify-input', params, { timeoutMs: 120_000 })
+      return {
+        action: 'verify_input',
+        verdict: raw.verdict ?? null,
+        reason: raw.reason ?? '',
+        desktop: raw.desktop ?? null,
+        dpi: raw.dpi ?? null,
+        target: raw.target ?? { x: Math.round(x), y: Math.round(y), button, gapMs },
+        cursor: raw.cursor ?? null,
+        owner: raw.owner ?? null,
+        foregroundBefore: raw.foregroundBefore ?? null,
+        foregroundAfter: raw.foregroundAfter ?? null,
+        foregroundStable: raw.foregroundStable === true,
+        region: raw.region ?? null,
+        frame: raw.frame ?? null,
+        inject: raw.inject ?? null,
+        note:
+          raw.note ??
+          'verdict 只描述这一次读数。要靠它下结论，就再做一次已知会变的对照（同一个窗口里换一个会变的控件），两者一起才说明问题在哪。',
+      }
+    },
+
+    /**
      * Measure where a screenshot's pixels really are, by drawing a reference cursor mark and finding it.
      *
      * Every conversion elsewhere in this plugin is arithmetic over sizes Windows reported, and arithmetic
@@ -609,7 +901,7 @@ export function createEnvActions(config, logger) {
           inset: Number.isFinite(args.inset) ? args.inset : undefined,
           settleMs: Number.isFinite(args.settleMs) ? args.settleMs : undefined,
           keepScreenshots: args.keepScreenshots === true,
-          move: (x, y) => desktop('move', { X: x, Y: y, Duration: 0.02 }),
+          move: (x, y) => desktopAction('move', { X: x, Y: y, Duration: 0.02 }),
           cursor: () => readCursor(),
           cursorMetrics: () => readCursor(),
           capture: ({ path, drawCursor, handle: captureHandle }) =>
@@ -654,7 +946,7 @@ export function createEnvActions(config, logger) {
         settleMs: Number.isFinite(args.settleMs) ? args.settleMs : undefined,
         keepScreenshots: args.keepScreenshots === true,
         verify: args.verify !== false,
-        move: (x, y) => desktop('move', { X: x, Y: y, Duration: 0.02 }),
+        move: (x, y) => desktopAction('move', { X: x, Y: y, Duration: 0.02 }),
         cursor: () => readCursor(),
         cursorMetrics: () => readCursor(),
         capture: ({ path, drawCursor }) => (drawCursor ? capture(path, { drawCursor: true }) : capture(path)),

@@ -41,6 +41,11 @@ export function createMouseTool(actions) {
           'click_client: content offset override, as {x,y}. Defaults to the value measured on this machine for a browser; computer_window {action:"calibrate"} measures it per window.',
       },
       button: { type: 'string', enum: BUTTONS, description: 'click / click_client: which button. Default "left".' },
+      gapMs: {
+        type: 'number',
+        description:
+          'click / click_client: milliseconds between the button press and the release, each sent as its own input call. Default 60, because a control that hit-tests on the release needs the two separated in time. -1 sends the pair in one batch, which is what a target verified to ignore the gap wants.',
+      },
       count: { type: 'number', description: 'click / click_client: how many clicks. Default 1.' },
       double: {
         type: 'boolean',

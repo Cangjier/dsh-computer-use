@@ -1260,7 +1260,11 @@ export async function click(spec) {
           count,
         })
       } else {
-        await desktop('click', { X: Math.round(x), Y: Math.round(y), Button: button, Count: count })
+        // A gap of 0 is a real request -- press and release back to back -- so "not given" has to be a
+        // different value from "zero", which is what -1 means here.
+        const clickParams = { X: Math.round(x), Y: Math.round(y), Button: button, Count: count }
+        if (Number.isFinite(spec.gapMs)) clickParams.GapMs = Math.max(0, Math.round(spec.gapMs))
+        await desktop('click', clickParams)
       }
 
       return {
