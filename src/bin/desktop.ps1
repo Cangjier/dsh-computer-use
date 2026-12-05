@@ -1,4 +1,4 @@
-# Desktop input primitives for the computer-use plugin.
+﻿# Desktop input primitives for the computer-use plugin.
 #
 # Windows only. Every action is a single command so the caller can record exactly what
 # was done, and so a failure names the step that failed rather than a batch.
