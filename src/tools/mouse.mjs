@@ -12,7 +12,7 @@ import { CWD_PROPERTY, TRANSPORT_PROPERTY, defineFamilyTool } from './shared.mjs
 export const MOUSE_TOOL_NAME = 'computer_mouse'
 
 /** Every action this family exposes, in dispatch order. */
-export const MOUSE_ACTIONS = ['move', 'click', 'click_client', 'scroll', 'scroll_to']
+export const MOUSE_ACTIONS = ['move', 'click', 'click_client', 'drag', 'scroll', 'scroll_to']
 
 /** Which buttons a click can name. */
 const BUTTONS = ['left', 'right', 'middle']
@@ -22,12 +22,12 @@ export function createMouseTool(actions) {
     name: MOUSE_TOOL_NAME,
     actions: MOUSE_ACTIONS,
     extraProperties: {
-      x: { type: 'number', description: 'move / click: screen x in pixels.' },
-      y: { type: 'number', description: 'move / click: screen y in pixels.' },
+      x: { type: 'number', description: 'move / click / drag: screen x in pixels.' },
+      y: { type: 'number', description: 'move / click / drag: screen y in pixels.' },
       handle: {
         type: 'string',
         description:
-          'click / click_client: the window this click is meant for. With it the window is raised and verified first, and the click is withheld when it is not in front or does not own the point.',
+          'click / click_client / drag: the window this action is meant for. With it the window is raised and verified first, and the action is withheld when it is not in front or does not own the point.',
       },
       client: {
         type: 'object',
@@ -51,6 +51,35 @@ export function createMouseTool(actions) {
         type: 'boolean',
         description:
           'click / click_client: send a real double-click rather than two separate clicks, which a target may not pair up.',
+      },
+      from: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          'drag: where the button goes down, as {x,y} in screen pixels. Omitted means "wherever the pointer is now" — but give it whenever you know, because a press at the pointer\'s stale position is a drag that starts somewhere you did not choose.',
+      },
+      fromClient: {
+        type: 'object',
+        additionalProperties: true,
+        description: 'drag: the press point in the window\'s client coordinates, as {x,y}. Requires "handle". Same relationship to "from" that click_client has to click.',
+      },
+      toClient: {
+        type: 'object',
+        additionalProperties: true,
+        description: 'drag: the release point in the window\'s client coordinates, as {x,y}. Requires "handle"; replaces "x"/"y".',
+      },
+      steps: {
+        type: 'number',
+        description:
+          'drag: how many waypoints the path is cut into, 1..200. Default about 20. The pointer is moved through every one of them: an application that tracks a drag reads the path, and a press and a release at two points with nothing between is a stray click to it.',
+      },
+      stepMs: {
+        type: 'number',
+        description: 'drag: milliseconds between waypoints, 0..2000. Default 12. A slow drag is what an application that samples the pointer needs.',
+      },
+      durationMs: {
+        type: 'number',
+        description: 'drag: how long the travel should take in total, 0..60000 ms. When both are given, "steps" decides how finely the path is cut and this decides how long it takes.',
       },
       notches: {
         type: 'number',

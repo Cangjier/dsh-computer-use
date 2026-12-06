@@ -69,7 +69,17 @@ param(
   [switch]$Wide,
   # clear-path: actually minimize the shell overlays that are covering the point. Without it the
   # action only reports, which is the safe direction for a thing that hides windows.
-  [switch]$Act
+  [switch]$Act,
+  # drag: milliseconds to hold still after the press, before the first segment moves. A target that
+  # arms its drag on the press needs the pointer to still be where it pressed when the first move
+  # arrives; sending both in the same instant is how a drag becomes a click that went nowhere.
+  [int]$HoldMs = 60,
+  # drag: milliseconds between segments. The segment COUNT is derived from this and -Duration rather
+  # than passed separately, so the caller states how long the gesture takes and how finely it is cut.
+  [int]$SegMs = 12,
+  # drag/press: the window the gesture is meant for. Given it, the foreground is re-checked before the
+  # button goes down, and a mismatch throws instead of pressing into whatever happens to be in front.
+  [int]$RequireForeground = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -347,6 +357,17 @@ public static class Desktop {
     const uint KEYEVENTF_UNICODE = 0x0004;
     const uint KEYEVENTF_SCANCODE = 0x0008;
     const uint MOUSEEVENTF_MOVE = 0x0001;
+    // Absolute positioning. SetCursorPos is used for plain moves, but a move that happens WHILE a
+    // button is held has to go through SendInput: SetCursorPos moves the pointer without generating
+    // the mouse-move input the target is watching for, so a drag built on it looks stationary to the
+    // application even though the cursor visibly travelled.
+    const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+    // Maps the absolute coordinates onto the whole virtual desktop rather than the primary monitor.
+    // Without it, an absolute move is interpreted against the primary monitor only, which is wrong
+    // the moment there is a second display — and on this machine it made the request land at the
+    // virtual-desktop origin instead of the point asked for (measured: asked 424,953, observed 12,16,
+    // corrected to 700,800 as asked once this flag was added).
+    const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
     const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     const uint MOUSEEVENTF_LEFTUP = 0x0004;
     const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -446,6 +467,129 @@ public static class Desktop {
             Send(new INPUT[] { Mouse(up, 0, 0, 0) });
         }
         return "clicked " + button + " x" + count + " with a " + gapMs + "ms gap between down and up";
+    }
+
+    /// The two halves of a press, as separate actions.
+    ///
+    /// A click is a press and a release that belong together; a drag is a press, a journey, and a
+    /// release at the other end. Exposing the halves separately is what makes the journey possible,
+    /// and it is also the honest shape: a caller that presses must be able to see that the button is
+    /// still down, which is why the release is never sent on a path that did not complete.
+    public static string Press(string button, bool down) {
+        uint flag = ButtonFlag(button, down);
+        INPUT report = Mouse(flag, 0, 0, 0);
+        Send(new INPUT[] { report });
+        return (down ? "button down: " : "button up: ") + button;
+    }
+
+    static uint ButtonFlag(string button, bool down) {
+        if (button == "right") return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+        if (button == "middle") return down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+        return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    }
+
+    /// Press, travel to a destination in interpolated segments, release — and record every segment.
+    ///
+    /// The segments are the point of the whole thing. A target that tracks a drag reads the pointer's
+    /// path, not just where it ended up: a single jump from press to destination is a press and a
+    /// release at two unrelated places, which most applications discard as a stray click. So the move
+    /// is cut into segments, each one its own input report followed by a sleep, and every segment's
+    /// requested and OBSERVED position is kept so the path can be checked afterwards rather than
+    /// assumed.
+    ///
+    /// The release is in a finally block on purpose. An exception part-way through a drag would
+    /// otherwise leave the button held down, and a stuck button turns every later action on this
+    /// desktop into a selection gesture. Releasing in the failing path is the lesser evil, and the
+    /// returned `released` plus `failedSegment` say that it happened.
+    public static string Drag(int x, int y, string button, int holdMs, int segMs, double seconds, int requireForeground) {
+        POINT start; GetCursorPos(out start);
+
+        // Time is the caller's unit, segments are this method's. A floor of one segment and a ceiling
+        // of 600 keep a pathological request (an hour of dragging, or a segment per pixel of a
+        // 4K screen) from turning into thousands of sleeps.
+        int segments = Math.Max(1, (int)Math.Round(seconds * 1000.0 / segMs));
+        if (segments > 600) segments = 600;
+
+        if (requireForeground != 0) {
+            IntPtr front = GetForegroundWindow();
+            if (front.ToInt64() != requireForeground) {
+                return "{\"ok\":false,\"error\":\"FOREGROUND_CHANGED\",\"reason\":\"" +
+                       JsonEscape("the foreground is now " + front.ToInt64() + " (" + TitleOf(front) +
+                                  "), not the window this drag was meant for (" + requireForeground +
+                                  "): the press would land on whatever is in front") + "\"}";
+            }
+        }
+
+        var segmentsJson = new System.Text.StringBuilder();
+        bool released = false;
+        int failedSegment = -1;
+        string failure = "";
+        int lastObservedX = start.X;
+        int lastObservedY = start.Y;
+
+        try {
+            Send(new INPUT[] { Mouse(ButtonFlag(button, true), 0, 0, 0) });
+            if (holdMs > 0) Thread.Sleep(holdMs);
+
+            for (int i = 1; i <= segments; i++) {
+                int nx = start.X + (int)Math.Round((x - start.X) * (double)i / segments);
+                int ny = start.Y + (int)Math.Round((y - start.Y) * (double)i / segments);
+                // Absolute mouse input is expressed as a fraction of the desktop, not in pixels:
+                // SendInput wants 0..65535 mapped across the virtual desktop, which is why the pixel
+                // target has to be converted here. The metrics are read per segment rather than once,
+                // because a resolution change mid-drag is exactly the sort of thing that would
+                // otherwise send every later segment to a point computed against stale geometry.
+                int vdX = GetSystemMetrics(76), vdY = GetSystemMetrics(77);
+                int vdW = GetSystemMetrics(78), vdH = GetSystemMetrics(79);
+                if (vdW < 2 || vdH < 2) { vdW = Math.Max(vdW, 2); vdH = Math.Max(vdH, 2); }
+                int ax = (int)Math.Round((nx - vdX) * 65535.0 / (vdW - 1));
+                int ay = (int)Math.Round((ny - vdY) * 65535.0 / (vdH - 1));
+
+                INPUT[] move = new INPUT[] { Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay, 0) };
+                Send(move);
+                if (segMs > 0) Thread.Sleep(segMs);
+
+                POINT seen; GetCursorPos(out seen);
+                lastObservedX = seen.X; lastObservedY = seen.Y;
+                bool arrived = Math.Abs(seen.X - nx) <= 3 && Math.Abs(seen.Y - ny) <= 3;
+
+                if (i > 1) segmentsJson.Append(',');
+                segmentsJson.Append("{\"index\":").Append(i)
+                            .Append(",\"requested\":{")
+                            .Append("\"x\":").Append(nx).Append(",\"y\":").Append(ny).Append('}')
+                            .Append(",\"observed\":{")
+                            .Append("\"x\":").Append(seen.X).Append(",\"y\":").Append(seen.Y).Append('}')
+                            .Append(",\"arrived\":").Append(arrived ? "true" : "false").Append('}');
+
+                if (!arrived) {
+                    failedSegment = i;
+                    failure = "指定传输没有把指针放到第 " + i + " 段的落点 " + nx + "," + ny +
+                              "，实际停在 " + seen.X + "," + seen.Y +
+                              "：按下途中的指针位置不可信，这次拖拽的结果不能当作有效。";
+                    break;
+                }
+            }
+        } finally {
+            Send(new INPUT[] { Mouse(ButtonFlag(button, false), 0, 0, 0) });
+            released = true;
+        }
+
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{\"ok\":").Append(failedSegment < 0 ? "true" : "false");
+        sb.Append(",\"error\":").Append(failedSegment < 0 ? "null" : "\"POINTER_NOT_ARRIVED\"");
+        sb.Append(",\"reason\":\"").Append(JsonEscape(failure)).Append('"');
+        sb.Append(",\"button\":\"").Append(JsonEscape(button)).Append('"');
+        sb.Append(",\"from\":{\"x\":").Append(start.X).Append(",\"y\":").Append(start.Y).Append('}');
+        sb.Append(",\"destination\":{\"x\":").Append(x).Append(",\"y\":").Append(y).Append('}');
+        sb.Append(",\"endedAt\":{\"x\":").Append(lastObservedX).Append(",\"y\":").Append(lastObservedY).Append('}');
+        sb.Append(",\"segments\":").Append(segments);
+        sb.Append(",\"segMs\":").Append(segMs);
+        sb.Append(",\"holdMs\":").Append(holdMs);
+        sb.Append(",\"released\":").Append(released ? "true" : "false");
+        sb.Append(",\"failedSegment\":").Append(failedSegment);
+        sb.Append(",\"path\":[").Append(segmentsJson.ToString()).Append(']');
+        sb.Append('}');
+        return sb.ToString();
     }
 
     public static string Scroll(int notches) {
@@ -1460,6 +1604,28 @@ switch ($Action) {
     $gap = if ($GapMs -lt 0) { 60 } else { $GapMs }
     $detail = if ($GapMs -eq -1) { [Desktop]::Click($Button, $Count) } else { [Desktop]::ClickGap($Button, $Count, $gap) }
     Write-Result @{ ok = $true; detail = $detail; at = "$($p.X),$($p.Y)"; gapMs = $gap; batched = ($GapMs -eq -1) }
+  }
+
+  'press' {
+    # One half of a press, on its own. Exposed so a caller can hold a button across several
+    # coordinate decisions it makes in between -- and so a stuck button can be released by hand if a
+    # caller ever leaves one down.
+    if ($Text -eq 'down' -or $Text -eq 'up') {
+      Write-Result @{ ok = $true; detail = [Desktop]::Press($Button, ($Text -eq 'down')) }
+    } else {
+      throw 'press needs -Text down|up'
+    }
+  }
+
+  'drag' {
+    if ($X -eq [int]::MinValue -or $Y -eq [int]::MinValue) { throw 'drag needs -X and -Y (the destination)' }
+    if ($Duration -le 0) { throw 'drag needs -Duration > 0 (seconds for the whole gesture)' }
+    if ($SegMs -lt 0) { throw 'drag needs -SegMs >= 0' }
+    if ($HoldMs -lt 0) { throw 'drag needs -HoldMs >= 0' }
+    # The destination is a screen coordinate in the SAME space GetCursorPos answers in, which is what
+    # the caller is told by `computer_env {action:"dpi"}`: the helper pins its awareness, so the
+    # coordinate the caller reads from a capture is the coordinate this method presses at.
+    Write-Output ([Desktop]::Drag($X, $Y, $Button, $HoldMs, $SegMs, $Duration, $RequireForeground))
   }
 
   'scroll' {

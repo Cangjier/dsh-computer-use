@@ -15,12 +15,17 @@
  */
 import { join, resolve } from 'node:path'
 import {
+  CONTENT_OFFSET,
+  DRAG_REASONS,
   TRANSPORT_PREFERENCE,
   annotateMatches,
   click as coreClick,
   clickClient as coreClickClient,
+  clientToScreen,
+  cursor as coreCursor,
   desktop,
   difference,
+  drag as coreDrag,
   findLines,
   matchTemplate,
   normaliseScales,
@@ -48,6 +53,33 @@ const DEFAULT_NO_CHANGE_PIXELS = 16
 
 /** The template-match floor `scroll_to` starts from, the same one the locate actions use. */
 const DEFAULT_MIN_SCORE = 0.85
+
+/** How long to let the application react before the "after" frame of a drag's evidence is taken. */
+const DRAG_SETTLE_MS = 260
+
+/** The menu of reason codes a drag can come back with, for the error a caller actually reads. */
+const DRAG_REASON_MENU = Object.keys(DRAG_REASONS).join('、')
+
+/**
+ * The reason code carried by a failure, dug out of whatever wrappers it collected on the way up.
+ *
+ * The core raises a `drag` failure with a code on the error itself. By the time it reaches a tool
+ * call it may have been re-wrapped, so the message is searched as a fallback — the code is written
+ * into the message verbatim precisely so that it survives that, and a caller that branches on it
+ * must not be handed `undefined` because something re-threw the error with a prettier text.
+ *
+ * @param {unknown} error - the thrown value.
+ * @returns {string|null} the code, or null when none is recognisable.
+ */
+function reasonCodeOf(error) {
+  const direct = error && typeof error === 'object' && typeof error.code === 'string' ? error.code : null
+  if (direct !== null && Object.prototype.hasOwnProperty.call(DRAG_REASONS, direct)) return direct
+  const text = message(error)
+  for (const code of Object.keys(DRAG_REASONS)) {
+    if (text.includes(code)) return code
+  }
+  return direct
+}
 
 /** Turn any thrown value into a message worth showing a caller. */
 function message(error) {
@@ -203,6 +235,208 @@ export function createMouseActions(config, logger) {
 
       const outcome = await coreClickClient(handle, { x: Number(client.x), y: Number(client.y) }, options)
       return { action: 'click_client', ...outcome }
+    },
+
+    /**
+     * Press at one point, travel to another in segments, release — and measure whether the picture
+     * moved.
+     *
+     * The evidence is the reason this is an action rather than two `press` calls and a `move`: a
+     * gesture that never reached the application leaves the screen byte-identical, and nothing in the
+     * injected input's own success says whether that happened. So a frame is taken before the press
+     * and another after the release, the two are differenced, and the count is returned. A drag whose
+     * button went down, travelled and came up with an unchanged picture says so as NOTHING_CHANGED
+     * instead of quietly reporting success.
+     *
+     * @param {object} args - the tool arguments.
+     * @returns {Promise<object>} the path travelled, whether the button came up, and the pixel diff.
+     */
+    async drag(args) {
+      const button = typeof args.button === 'string' && args.button !== '' ? args.button : 'left'
+      if (!['left', 'right', 'middle'].includes(button)) {
+        throw new ComputerUseError(`computer_mouse drag: "button" 只能是 left、right 或 middle，收到 ${JSON.stringify(args.button)}。`)
+      }
+
+      // Screen coordinates, from either space. A drag can be given the same pair of coordinate
+      // systems a click can, because the situation is the same one: sometimes the caller has a screen
+      // point, and sometimes it has a point from inside the application.
+      let toX
+      let toY
+      let fromX
+      let fromY
+      const handleArg = args.handle === undefined || args.handle === null ? null : Number(args.handle)
+      if (handleArg !== null) {
+        if (!Number.isFinite(handleArg) || handleArg <= 0) {
+          throw new ComputerUseError('computer_mouse drag: "handle" 必须是正整数窗口句柄。')
+        }
+      }
+
+      if (args.toClient !== undefined && args.toClient !== null) {
+        if (handleArg === null) {
+          throw new ComputerUseError('computer_mouse drag: 给了 "toClient" 就必须给 "handle"，否则不知道这是哪个窗口的客户区坐标。')
+        }
+        const target = await windowByHandle(handleArg)
+        if (target === null) {
+          throw new ComputerUseError(`computer_mouse drag: 找不到句柄为 ${handleArg} 的窗口，无法换算客户区坐标。`)
+        }
+        const offset = args.offset === undefined || args.offset === null ? undefined : { x: Number(args.offset.x), y: Number(args.offset.y) }
+        const screen = clientToScreen({ x: Number(target.x ?? 0), y: Number(target.y ?? 0) }, { x: requireNumber(args.toClient.x, '"toClient.x"'), y: requireNumber(args.toClient.y, '"toClient.y"') }, offset ?? CONTENT_OFFSET)
+        toX = screen.x
+        toY = screen.y
+      } else {
+        toX = requireNumber(args.x, '"x"')
+        toY = requireNumber(args.y, '"y"')
+      }
+
+      let offset = undefined
+      if (args.offset !== undefined && args.offset !== null) {
+        offset = { x: Number(args.offset.x), y: Number(args.offset.y) }
+      }
+      if (args.fromClient !== undefined && args.fromClient !== null) {
+        if (handleArg === null) {
+          throw new ComputerUseError('computer_mouse drag: 给了 "fromClient" 就必须给 "handle"。')
+        }
+        const target = await windowByHandle(handleArg)
+        if (target === null) {
+          throw new ComputerUseError(`computer_mouse drag: 找不到句柄为 ${handleArg} 的窗口，无法换算客户区坐标。`)
+        }
+        const screen = clientToScreen({ x: Number(target.x ?? 0), y: Number(target.y ?? 0) }, { x: requireNumber(args.fromClient.x, '"fromClient.x"'), y: requireNumber(args.fromClient.y, '"fromClient.y"') }, offset ?? CONTENT_OFFSET)
+        fromX = screen.x
+        fromY = screen.y
+      } else if (args.from !== undefined && args.from !== null) {
+        fromX = requireNumber(args.from.x, '"from.x"')
+        fromY = requireNumber(args.from.y, '"from.y"')
+      }
+
+      const stepsArg = args.steps === undefined || args.steps === null ? null : Math.round(requireNumber(args.steps, '"steps"'))
+      if (stepsArg !== null && (stepsArg < 1 || stepsArg > 200)) {
+        throw new ComputerUseError('computer_mouse drag: "steps" 要在 1..200 之间（路径切成的段数）。')
+      }
+      const stepMs = args.stepMs === undefined || args.stepMs === null ? undefined : Math.round(requireNumber(args.stepMs, '"stepMs"'))
+      if (stepMs !== undefined && (stepMs < 0 || stepMs > 2000)) {
+        throw new ComputerUseError('computer_mouse drag: "stepMs" 要在 0..2000 毫秒之间（每段之间的等待）。')
+      }
+      const durationMs = args.durationMs === undefined || args.durationMs === null ? undefined : Math.round(requireNumber(args.durationMs, '"durationMs"'))
+      if (durationMs !== undefined && (durationMs < 0 || durationMs > 60_000)) {
+        throw new ComputerUseError('computer_mouse drag: "durationMs" 要在 0..60000 毫秒之间（整段行程的时长）。')
+      }
+
+      if (args.region === undefined || args.region === null) {
+        if (args.handle === undefined || args.handle === null) {
+          throw new ComputerUseError(
+            'computer_mouse drag: 需要 "region"（证明画面动了的对比区域）或 "handle"（整窗对比）。没有它就无法证明这次拖拽真的改变了画面。',
+          )
+        }
+      }
+      const region = args.region === undefined || args.region === null ? null : parseRegion(args.region)
+
+      const spec = { toX, toY, button }
+      if (fromX !== undefined && fromY !== undefined) {
+        spec.fromX = fromX
+        spec.fromY = fromY
+      }
+      if (handleArg !== null) spec.handle = handleArg
+      if (stepsArg !== null) spec.steps = stepsArg
+      if (stepMs !== undefined) spec.stepMs = stepMs
+      if (durationMs !== undefined) spec.durationMs = durationMs
+      if (typeof args.transport === 'string' && args.transport !== '' && args.transport !== 'auto') spec.transport = args.transport
+
+      const shotOptions = region !== null ? { region } : { handle: handleArg }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const beforePath = join(config.screenshotDir, `drag-${stamp}-before.png`)
+      const afterPath = join(config.screenshotDir, `drag-${stamp}-after.png`)
+
+      // The "before" frame is taken BEFORE the press, so a change caused by anything at all during
+      // the gesture is attributed to the gesture rather than to this capture.
+      await capture(beforePath, shotOptions)
+      const before = readPngFile(beforePath)
+
+      let outcome = null
+      let thrown = null
+      try {
+        outcome = await coreDrag(spec)
+      } catch (error) {
+        thrown = error
+      }
+
+      // Waited out even on the failing path: a gesture that failed part-way can still have moved
+      // something, and reporting "nothing changed" from a frame taken too early would be a lie.
+      await new Promise((resolve) => setTimeout(resolve, DRAG_SETTLE_MS))
+      await capture(afterPath, shotOptions)
+      const after = readPngFile(afterPath)
+      const change = difference(before, after)
+
+      // Where the pointer ended up, read rather than assumed: the helper's per-segment trail is the
+      // path it asked for, and this is the one position the desktop itself reports afterwards.
+      let pointer = null
+      try {
+        const at = await coreCursor()
+        pointer = { x: at.x, y: at.y }
+      } catch {
+        pointer = null
+      }
+
+      const evidence = {
+        before: beforePath,
+        after: afterPath,
+        changedPixels: change.changed,
+        totalPixels: change.total,
+        percentChanged: Number(((change.changed / change.total) * 100).toFixed(4)),
+        meanDelta: Number(change.mean.toFixed(4)),
+        maxDelta: change.max,
+      }
+
+      if (thrown !== null) {
+        const code = reasonCodeOf(thrown) ?? 'TRANSPORT_FAILED'
+        const failed = {
+          action: 'drag',
+          ok: false,
+          failureCode: code,
+          reason: DRAG_REASONS[code] ?? null,
+          message: message(thrown),
+          button,
+          from: fromX === undefined || fromY === undefined ? null : { x: Math.round(fromX), y: Math.round(fromY) },
+          to: { x: Math.round(toX), y: Math.round(toY) },
+          handle: handleArg,
+          evidence,
+          pointer,
+          note:
+            code === 'NOTHING_CHANGED'
+              ? '按钮按下、走过、抬起都执行了，但这段画面一个像素都没变：应用没有把这个手势当成拖拽。检查起点是否真的落在图元上、目标是否允许被拖动。'
+              : '这次拖拽没有执行完，画面差分只是附带信息，不要当作证据。失败原因码在 failureCode 里。',
+        }
+        logger.info(`computer-use: drag 失败 ${code}（变化像素 ${change.changed}/${change.total}）`)
+        return failed
+      }
+
+      const unchanged = change.changed === 0
+      const result = {
+        action: 'drag',
+        ok: !unchanged,
+        failureCode: unchanged ? 'NOTHING_CHANGED' : null,
+        reason: unchanged ? DRAG_REASONS.NOTHING_CHANGED : null,
+        button,
+        from: { x: outcome.fromX, y: outcome.fromY },
+        to: { x: outcome.toX, y: outcome.toY },
+        handle: handleArg,
+        target: outcome.target,
+        transport: outcome.transport,
+        segments: outcome.segments,
+        segMs: outcome.segMs,
+        holdMs: outcome.holdMs,
+        released: outcome.released,
+        endedAt: outcome.endedAt,
+        path: outcome.path,
+        evidence,
+        pointer,
+        note: unchanged
+          ? '手势本身执行了（按下→分段移动→抬起），但 region/handle 这块画面一个像素都没变，所以没有证据说明应用接收了这次拖拽。'
+          : 'ok=true 只代表按钮按下、走过、抬起并且这段画面确实变了；变的是不是你想要的那个图元，仍然要由调用者看着证据判断。',
+      }
+      logger.info(
+        `computer-use: drag ${outcome.fromX},${outcome.fromY} → ${outcome.toX},${outcome.toY}，${outcome.segments} 段，变化像素 ${change.changed}/${change.total}`,
+      )
+      return result
     },
 
     /**

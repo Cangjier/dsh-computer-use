@@ -895,9 +895,13 @@ export const POINTER_HOTSPOT = { x: 0, y: 0 }
 
 /** Raised when an automation step cannot be carried out. */
 export class AutomationError extends Error {
-  constructor(message) {
+  constructor(message, code = null) {
     super(message)
     this.name = 'AutomationError'
+    // A stable identifier the caller can branch on. The message is for a human and its wording
+    // changes; this does not. An error raised where no better code is known carries none, and the
+    // caller is expected to treat that as "failed, reason not classified" rather than guess.
+    this.code = code
   }
 }
 
@@ -1280,6 +1284,250 @@ export async function click(spec) {
   }
 
   throw new AutomationError(`所有鼠标传输都失败：${failures.join(' | ')}`)
+}
+
+/**
+ * Reason codes `drag` can fail with.
+ *
+ * A silent failure is the thing this list exists to prevent: a drag that did not happen and a drag
+ * that happened look identical from the caller's side, because the pointer ends up somewhere either
+ * way. Each code names a distinct question that was answered NO, so a caller can tell "the button
+ * never went down here" from "the picture never changed".
+ */
+export const DRAG_REASONS = {
+  MISSING_ARGS: 'x/y (or from) were not numbers, so no gesture could be aimed.',
+  UNKNOWN_BUTTON: 'the named button is not left/right/middle.',
+  NO_WINDOW_HANDLE: 'a client coordinate was given without the window it belongs to.',
+  WINDOW_NOT_FOUND: 'the named handle is not a visible top-level window.',
+  FOREGROUND_NOT_TARGET: 'another window held the foreground, so the press would have hit it.',
+  POINT_NOT_OWNED: 'the point belongs to a different window than the one named: something is covering it.',
+  POINTER_NOT_ARRIVED: 'a transport could not put the pointer on a waypoint, mid-gesture.',
+  DESTINATION_OUTSIDE_WINDOW: 'the end of the drag leaves the named window, so the release would land elsewhere.',
+  NOTHING_CHANGED: 'the gesture ran, the button was released, and the picture did not change by one pixel.',
+  TRANSPORT_FAILED: 'every mouse transport refused the gesture.',
+  DESTINATION_UNREACHABLE: 'the destination is off the virtual desktop, so no transport can reach it.',
+}
+
+/**
+ * Drag from one point to another: press, travel in segments, release.
+ *
+ * The journey is the reason this exists. A press and a release at two separate places — with nothing
+ * in between — is what a click looks like to an application, and most of them discard it as a stray
+ * click; a sketch solver, a slider and a selection rectangle all read the PATH, not the endpoints.
+ * So the pointer is moved through every intermediate point, one input report each, and the observed
+ * position of every segment is recorded rather than assumed.
+ *
+ * The guards are the same ones `click` uses, applied to the place the button goes DOWN rather than
+ * to a single point: the named window is raised and checked, and the start point is checked against
+ * the window that actually owns it. The destination is checked against the named window's rectangle,
+ * because a release outside the window that was armed for the drag leaves the gesture unfinished in
+ * the target while looking complete to the caller.
+ *
+ * @param {object} spec - the gesture.
+ * @param {number} spec.toX - destination screen x.
+ * @param {number} spec.toY - destination screen y.
+ * @param {number} [spec.fromX] - start screen x. Defaults to the pointer's current position.
+ * @param {number} [spec.fromY] - start screen y. Defaults to the pointer's current position.
+ * @param {number} [spec.handle] - the window the gesture is meant for.
+ * @param {string} [spec.button] - `'left'`, `'right'`, or `'middle'`.
+ * @param {number} [spec.steps] - waypoints to cut the path into. Defaults to about 20.
+ * @param {number} [spec.durationMs] - how long the travel should take. Defaults to zero extra
+ *   waiting: the segments are sent as fast as the target can be expected to read them.
+ * @param {number} [spec.stepMs] - milliseconds between segments. Defaults to 12.
+ * @param {string} [spec.transport] - a transport the caller insists on.
+ * @returns {Promise<object>} where the gesture went, the per-segment path, and the measured change.
+ * @throws {AutomationError} with a `code` from {@link DRAG_REASONS} when a guard refused it.
+ */
+export async function drag(spec = {}) {
+  const toX = Number(spec.toX)
+  const toY = Number(spec.toY)
+  if (!Number.isFinite(toX) || !Number.isFinite(toY)) {
+    throw new AutomationError('drag 需要数字的 toX 与 toY（拖拽终点）', 'MISSING_ARGS')
+  }
+
+  const button = spec.button ?? 'left'
+  if (!['left', 'right', 'middle'].includes(button)) {
+    throw new AutomationError(`drag 的 button 只能是 left、right 或 middle，收到 ${JSON.stringify(spec.button)}`, 'UNKNOWN_BUTTON')
+  }
+
+  const stepsArg = Number(spec.steps)
+  const steps = Number.isFinite(stepsArg) && stepsArg > 0 ? Math.min(200, Math.round(stepsArg)) : null
+  const stepMs = Number.isFinite(Number(spec.stepMs)) ? Math.max(0, Math.round(Number(spec.stepMs))) : 12
+  const durationMs = Number.isFinite(Number(spec.durationMs)) ? Math.max(0, Math.round(Number(spec.durationMs))) : null
+
+  const handleArg = spec.handle === undefined || spec.handle === null ? null : Number(spec.handle)
+  if (handleArg !== null && (!Number.isFinite(handleArg) || handleArg <= 0)) {
+    throw new AutomationError('drag 的 handle 必须是正整数窗口句柄', 'NO_WINDOW_HANDLE')
+  }
+
+  // The start point: explicit, or wherever the pointer already is. Read here rather than assumed, so
+  // the reported path describes the gesture that actually happened.
+  let fromX = Number(spec.fromX)
+  let fromY = Number(spec.fromY)
+  if (!Number.isFinite(fromX) || !Number.isFinite(fromY)) {
+    const at = await cursor()
+    fromX = Number(at.x)
+    fromY = Number(at.y)
+  }
+
+  let target = null
+  if (handleArg !== null) {
+    target = await windowByHandle(handleArg)
+    if (target === null) {
+      throw new AutomationError(`找不到句柄为 ${handleArg} 的可见顶层窗口，无法作为拖拽目标`, 'WINDOW_NOT_FOUND')
+    }
+
+    // A destination outside the window is refused before anything is pressed: releasing outside ends
+    // the gesture in some other application, which is worse than not starting it.
+    const left = Number(target.x ?? 0)
+    const top = Number(target.y ?? 0)
+    const right = left + Number(target.width ?? 0)
+    const bottom = top + Number(target.height ?? 0)
+    if (toX < left || toX >= right || toY < top || toY >= bottom) {
+      throw new AutomationError(
+        `拖拽终点 ${Math.round(toX)},${Math.round(toY)} 不在目标窗口 ${handleArg} 的矩形内（${left},${top} ${right - left}x${bottom - top}）：` +
+          '抬起会落在窗口外，目标会一直以为按钮还按着。',
+        'DESTINATION_OUTSIDE_WINDOW',
+      )
+    }
+
+    await desktop('focus', { X: handleArg })
+    const front = await desktop('foreground')
+    if (Number(front.handle) !== Number(handleArg)) {
+      throw new AutomationError(
+        `拒绝拖拽：目标是窗口 ${handleArg}（"${front.title}"），但当前前台是 ${front.handle}。真实输入会送到前台窗口。`,
+        'FOREGROUND_NOT_TARGET',
+      )
+    }
+
+    // Who owns the place the button goes down at — a fully visible window can still be covered.
+    const owner = await desktop('atpoint', { X: Math.round(fromX), Y: Math.round(fromY) })
+    if (owner.handle !== undefined && Number(owner.handle) !== Number(handleArg)) {
+      throw new AutomationError(
+        `拒绝拖拽：起点 ${Math.round(fromX)},${Math.round(fromY)} 属于窗口 ${owner.handle}（"${owner.title}"），不是目标 ${handleArg}。有个窗口挡在上面。`,
+        'POINT_NOT_OWNED',
+      )
+    }
+  }
+
+  const order = spec.transport ? [spec.transport] : TRANSPORT_PREFERENCE.mouse
+  const failures = []
+
+  for (const transport of order) {
+    try {
+      // The pointer is moved onto the start point and confirmed BEFORE the press, exactly as `click`
+      // does: a transport that cannot position itself must fall through to the next one, and a press
+      // must never go down at a point that was never reached.
+      if (transport === 'virtualmouse') {
+        await virtualMouseInput('move', { x: fromX, y: fromY })
+      } else if (transport === 'sendinput') {
+        await desktop('move', { X: Math.round(fromX), Y: Math.round(fromY), Duration: 0.05 })
+      } else {
+        throw new AutomationError(`未知的输入传输：${transport}`, 'TRANSPORT_FAILED')
+      }
+
+      const at = await cursor()
+      if (Math.abs(at.x - Math.round(fromX)) > 3 || Math.abs(at.y - Math.round(fromY)) > 3) {
+        throw new AutomationError(`指针没有到达拖拽起点（停在 ${at.x},${at.y}）`, 'POINTER_NOT_ARRIVED')
+      }
+
+      // How the helper should cut the path. It takes time and derives segments; a caller that gave an
+      // explicit step count gets that count by giving the helper the equivalent duration.
+      const helperStepMs = steps === null ? stepMs : Math.max(1, Math.round((durationMs ?? steps * stepMs) / steps))
+      const travelSeconds = steps === null
+        ? Math.max(0.001, (durationMs ?? 0) / 1000)
+        : Math.max(0.001, ((steps * helperStepMs) + ((durationMs ?? 0) > 0 ? durationMs : 0)) / 1000)
+
+      if (transport === 'virtualmouse') {
+        // The device path presses and moves through the client, which takes the same arguments shape.
+        await virtualMouseInput('down', { button })
+        try {
+          const segments = steps ?? Math.max(1, Math.round(travelSeconds * 1000 / helperStepMs))
+          for (let index = 1; index <= segments; index += 1) {
+            await virtualMouseInput('move', {
+              x: Math.round(fromX + ((toX - fromX) * index) / segments),
+              y: Math.round(fromY + ((toY - fromY) * index) / segments),
+            })
+            if (helperStepMs > 0) await new Promise((resolve) => setTimeout(resolve, helperStepMs))
+          }
+        } finally {
+          // A device left with a button down turns every later action into a selection gesture.
+          await virtualMouseInput('up', { button })
+        }
+      } else {
+        const result = await desktop(
+          'drag',
+          {
+            X: Math.round(toX),
+            Y: Math.round(toY),
+            Button: button,
+            Duration: travelSeconds,
+            HoldMs: 60,
+            SegMs: helperStepMs,
+            // The helper re-checks the foreground itself, immediately before the press: between the
+            // guard above and the press below there is a window of time, and that window is exactly
+            // where a topmost overlay steals the input.
+            RequireForeground: handleArg === null ? null : Math.round(handleArg),
+          },
+          { timeoutMs: 120_000 },
+        )
+
+        if (result.ok !== true) {
+          const code = typeof result.error === 'string' && result.error !== '' ? result.error : 'TRANSPORT_FAILED'
+          const error = new AutomationError(`拖拽失败（${code}）：${result.reason ?? '（helper 没有给出原因）'}`, code)
+          error.evidence = result
+          throw error
+        }
+
+        return {
+          fromX: Math.round(fromX),
+          fromY: Math.round(fromY),
+          toX: Math.round(toX),
+          toY: Math.round(toY),
+          button,
+          transport,
+          target: target === null ? null : { handle: Number(target.handle), title: target.title, x: target.x, y: target.y, width: target.width, height: target.height },
+          segments: Number(result.segments ?? 0),
+          segMs: Number(result.segMs ?? helperStepMs),
+          holdMs: Number(result.holdMs ?? 60),
+          released: result.released === true,
+          endedAt: result.endedAt ?? null,
+          path: Array.isArray(result.path) ? result.path : [],
+          failureCode: null,
+        }
+      }
+
+      // The device branch has no helper report to return, so the endpoints it used are echoed here.
+      return {
+        fromX: Math.round(fromX),
+        fromY: Math.round(fromY),
+        toX: Math.round(toX),
+        toY: Math.round(toY),
+        button,
+        transport,
+        target: target === null ? null : { handle: Number(target.handle), title: target.title, x: target.x, y: target.y, width: target.width, height: target.height },
+        segments: steps ?? null,
+        segMs: helperStepMs,
+        holdMs: 0,
+        released: true,
+        endedAt: null,
+        path: [],
+        failureCode: null,
+      }
+    } catch (error) {
+      // A guard failure is not a transport failure: retrying it on another transport would press in
+      // the same wrong place again. Only "this transport could not do it" is worth trying elsewhere,
+      // so an error that names a condition of the DESKTOP is surfaced immediately.
+      const code = error instanceof AutomationError ? error.code : null
+      if (code !== null && code !== 'TRANSPORT_FAILED' && code !== 'POINTER_NOT_ARRIVED') {
+        throw error
+      }
+      failures.push(`${transport}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const codes = failures.join(' | ')
+  throw new AutomationError(`拖拽在所有鼠标传输上都失败了：${codes}`, 'TRANSPORT_FAILED')
 }
 
 /**

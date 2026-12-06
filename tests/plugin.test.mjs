@@ -12,6 +12,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { apply, inject, name, normalizeConfig } from '../index.mjs'
+import { DRAG_REASONS } from '../src/core/index.mjs'
+import { MOUSE_ACTIONS } from '../src/tools/mouse.mjs'
 import { TOOL_NAMES, toolDefinitions } from '../src/tools/index.mjs'
 
 /** A file that certainly exists, whoever runs the tests from wherever: this test file itself. */
@@ -172,7 +174,22 @@ test('every action rejects a malformed call from its arguments, without touching
     ['computer_mouse', 'scroll_to', { needle: 'x', region: '1,2,3,4', imageScale: 0 }, /"imageScale"/],
     ['computer_mouse', 'click_client', { handle: 'x' }, /需要 "handle"/],
     ['computer_mouse', 'click_client', { handle: 1 }, /需要 "client"/],
-    ['computer_keyboard', 'type', {}, /需要 "text"/],
+    // drag: every one of these is refused from the arguments alone, before a capture is taken or the
+    // button is pressed. They are listed in the order the action checks them, so each expected message
+    // also pins down which check ran first — an empty call complains about the destination, not about
+    // the window it never mentioned.
+    ['computer_mouse', 'drag', {}, /"x" 需要数字/],
+    ['computer_mouse', 'drag', { x: 1 }, /"y"/],
+    ['computer_mouse', 'drag', { toClient: { x: 1, y: 1 } }, /"toClient" 就必须给 "handle"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, handle: 'abc' }, /正整数窗口句柄/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, steps: 0 }, /"steps"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, steps: 999 }, /"steps"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, stepMs: -1 }, /"stepMs"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, stepMs: 5000 }, /"stepMs"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, durationMs: -5 }, /"durationMs"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, durationMs: 999999 }, /"durationMs"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1 }, /需要 "region"/],
+    ['computer_mouse', 'drag', { x: 1, y: 1, region: '1,2,3,4', button: 'thumb' }, /"button" 只能是/],    ['computer_keyboard', 'type', {}, /需要 "text"/],
     ['computer_keyboard', 'key', {}, /需要 "chord"/],
     ['computer_keyboard', 'type', { text: 'hi', handle: 'abc' }, /必须是正整数窗口句柄/],
     ['computer_keyboard', 'key', { chord: 'ENTER', handle: 'abc' }, /必须是正整数窗口句柄/],
@@ -208,5 +225,40 @@ test('an unknown transport is rejected through the schema enum rather than at ru
     const transport = definition.parameters.properties.transport
     if (transport === undefined) continue
     assert.deepEqual(transport.enum, ['auto', 'sendinput', 'virtualkbd', 'virtualmouse'])
+  }
+})
+
+test('drag is a first-class mouse action that declares its own knobs', () => {
+  const tool = surface().get('computer_mouse')
+  const action = tool.parameters.properties.action
+
+  assert.ok(action.enum.includes('drag'), 'drag must be dispatchable')
+  assert.match(action.description, /drag — /, 'drag needs a one-line explanation in the action enum')
+  for (const property of ['from', 'fromClient', 'toClient', 'steps', 'stepMs', 'durationMs']) {
+    assert.ok(tool.parameters.properties[property] !== undefined, `computer_mouse needs a "${property}" property for drag`)
+  }
+
+  // Adding an action must not renumber the existing ones: a caller that sends "click" must still get
+  // a click, whatever else the family has grown.
+  assert.deepEqual(MOUSE_ACTIONS, ['move', 'click', 'click_client', 'drag', 'scroll', 'scroll_to'])
+  assert.deepEqual(action.enum, MOUSE_ACTIONS, 'the resident enum and the dispatch list must be the same list')
+})
+
+test('the drag failure vocabulary is exported, so a caller can branch on it instead of on prose', () => {
+  // The codes are the contract: the sentences next to them will be reworded, these must not be.
+  for (const code of [
+    'MISSING_ARGS',
+    'UNKNOWN_BUTTON',
+    'NO_WINDOW_HANDLE',
+    'WINDOW_NOT_FOUND',
+    'FOREGROUND_NOT_TARGET',
+    'POINT_NOT_OWNED',
+    'POINTER_NOT_ARRIVED',
+    'DESTINATION_OUTSIDE_WINDOW',
+    'NOTHING_CHANGED',
+    'TRANSPORT_FAILED',
+  ]) {
+    assert.equal(typeof DRAG_REASONS[code], 'string', `DRAG_REASONS.${code} must exist and explain itself`)
+    assert.ok(DRAG_REASONS[code].length > 0)
   }
 })

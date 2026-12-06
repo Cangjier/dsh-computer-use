@@ -688,6 +688,25 @@ export const REGISTRY = {
         example: { action: 'click_client', handle: 132456, client: { x: 200, y: 120 } },
         seeAlso: ['click', 'computer_window'],
       },
+      drag: {
+        summary: 'press at one point, travel to another in segments, release — and prove with a pixel comparison whether the picture moved.',
+        use: 'for anything that is a gesture rather than a click: dragging an under-constrained sketch entity, moving a slider, rubber-band selecting, reordering a list row, resizing a pane.',
+        risk: 'a real press held down across several moves and then released: the button is down for the whole gesture, so whatever is under the pointer is being manipulated and a wrong start point manipulates the wrong thing.',
+        required: ['x/y (or toClient with handle)', 'region 或 handle'],
+        returns:
+          '{ ok, failureCode, button, from, to, target, transport, segments, segMs, holdMs, released, endedAt, path, evidence, pointer } — path holds every waypoint with its requested AND observed position, evidence holds the before/after capture paths plus changedPixels/totalPixels/percentChanged, and failureCode is null only when the gesture ran and the compared picture actually changed.',
+        cost: 'one window lookup, a raise, a foreground read, an owner read, a pointer read, the gesture itself (about 20 segments at 12 ms plus the 60 ms hold), then two captures and one PNG diff: roughly 1–3 s end to end.',
+        gotchas: [
+          'ok:false with failureCode NOTHING_CHANGED means the press, the travel and the release all executed and the compared area did not change by a single pixel — the application did not read the gesture as a drag. Usually the start point missed the entity, or the entity cannot be dragged in its current state (NX: a fully constrained sketch entity does not move, by design).',
+          'The other failure codes name a distinct refusal and are returned rather than thrown: FOREGROUND_NOT_TARGET (another window held the front, so the press would have hit it), POINT_NOT_OWNED (the start point belongs to a different window — something is covering the target), DESTINATION_OUTSIDE_WINDOW (the release would have landed outside the named window), POINTER_NOT_ARRIVED (a transport could not reach a waypoint mid-gesture), WINDOW_NOT_FOUND, UNKNOWN_BUTTON, MISSING_ARGS.',
+          'The button is released even when the gesture fails part-way, and "released" says so. A device left with a button down would turn every later action into a selection gesture.',
+          'segments are not decoration: an application that tracks a drag reads the path. A press and a release at two points with nothing in between is a stray click to most of them, which is why one-batch "move then release" is not offered.',
+          'Measured on this machine: with the SendInput transport the button goes down and the segments arrive, but the virtual HID device is the only transport whose input cannot be told apart from a real mouse. If NX ignores a drag that reports ok:true, run computer_env {action:"transports"} before concluding the coordinates are wrong.',
+          'evidence compares only the region (or window) you named. An unchanged count over a region that does not contain the dragged entity proves nothing — point it at the entity.',
+        ],
+        example: { action: 'drag', from: { x: 700, y: 800 }, x: 560, y: 1010, handle: 1639554, steps: 20, stepMs: 12, region: '38,22,1843,1038' },
+        seeAlso: ['click', 'click_client', 'computer_env', 'computer_locate'],
+      },
       scroll: {
         summary: 'scroll the window under the pointer by a number of notches.',
         use: 'to reach content that is off-screen, or to prove that a panel actually scrolls.',

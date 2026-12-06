@@ -91,7 +91,7 @@ export const GLOBAL_RULES = {
   scope: [
     'Windows only: the helpers are PowerShell driving Win32, and there is no macOS or Linux path.',
     'No clipboard, no UI Automation, no accessibility tree, no window-message posting. It drives the desktop the way a person does, which is why it works on applications that ignore synthetic input and why it cannot read a control\'s value directly.',
-    'No drag: press and release are not exposed, so a drag is not reachable through these tools yet.',
+    'Drag is a real action: computer_mouse {action:"drag"} presses, travels in segments and releases, and returns a pixel comparison proving the picture moved. What is NOT available is a drag that is guaranteed to be read as one on every target — that is a transport property, not a tool property (see the traps below).',
     'No routines shipped with the plugin, and no macro recorder: each tool call is one step. Sequences you have worked out live in computer_script as files you write, read and run — the plugin provides the library and the executor, never the sequence.',
     'Not a screen recorder and not a media tool: it captures still images and reads text. Anything to do with video production belongs to the video-factory plugin.',
   ],
