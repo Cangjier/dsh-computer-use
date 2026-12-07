@@ -622,9 +622,22 @@ public static class Desktop {
         while (text.Length > 0) {
             ushort modifier = 0;
             char lead = text[0];
-            if (lead == '^') { modifier = 0x11; text = text.Substring(1); }
-            else if (lead == '%') { modifier = 0x12; text = text.Substring(1); }
-            else if (lead == '+') { modifier = 0x10; text = text.Substring(1); }
+            if (lead == '^') { modifier = 0x11; text = text.Substring(1); }        // CTRL
+            else if (lead == '%') { modifier = 0x12; text = text.Substring(1); }   // ALT
+            else if (lead == '+') { modifier = 0x10; text = text.Substring(1); }   // SHIFT
+
+            // `ctrl+a` / `CTRL+a` / `control+a` spell the same thing as `^a`. Recognised here so the
+            // three forms cannot mean different things, and recorded in the report by the name the
+            // caller used.
+            foreach (var named in new[] { "ctrl+", "CTRL+", "control+", "Control+", "CONTROL+" }) {
+                if (text.StartsWith(named, StringComparison.Ordinal)) { modifier = 0x11; text = text.Substring(named.Length); break; }
+            }
+            foreach (var named in new[] { "alt+", "ALT+", "Alt+" }) {
+                if (text.StartsWith(named, StringComparison.Ordinal)) { modifier = 0x12; text = text.Substring(named.Length); break; }
+            }
+            foreach (var named in new[] { "shift+", "SHIFT+", "Shift+" }) {
+                if (text.StartsWith(named, StringComparison.Ordinal)) { modifier = 0x10; text = text.Substring(named.Length); break; }
+            }
             if (text.Length == 0) break;
 
             var events = new System.Collections.Generic.List<INPUT>();
@@ -636,12 +649,12 @@ public static class Desktop {
                 string name = text.Substring(1, close - 1).Trim().ToUpperInvariant();
                 text = text.Substring(close + 1);
                 ushort vk = VirtualKeyFor(name);
-                if (modifier != 0) events.Add(Key(modifier, 0, 0));
-                events.Add(Key(vk, 0, 0));
-                events.Add(Key(vk, 0, KEYEVENTF_KEYUP));
-                if (modifier != 0) events.Add(Key(modifier, 0, KEYEVENTF_KEYUP));
+                if (modifier != 0) events.Add(ScancodedKey(modifier, true));
+                events.Add(ScancodedKey(vk, true));
+                events.Add(ScancodedKey(vk, false));
+                if (modifier != 0) events.Add(ScancodedKey(modifier, false));
                 Send(events.ToArray());
-                sent.Add(name);
+                sent.Add(modifier == 0 ? name : ModifierName(modifier) + "+" + name);
                 continue;
             }
 
@@ -657,21 +670,58 @@ public static class Desktop {
             bool needsCtrl = (state & 2) != 0;
             bool needsAlt = (state & 4) != 0;
 
-            if (needsCtrl) events.Add(Key(0x11, 0, 0));
-            if (needsAlt) events.Add(Key(0x12, 0, 0));
-            if (needsShift) events.Add(Key(0x10, 0, 0));
-            if (modifier != 0) events.Add(Key(modifier, 0, 0));
-            events.Add(Key(key, 0, 0));
-            events.Add(Key(key, 0, KEYEVENTF_KEYUP));
-            if (modifier != 0) events.Add(Key(modifier, 0, KEYEVENTF_KEYUP));
-            if (needsShift) events.Add(Key(0x10, 0, KEYEVENTF_KEYUP));
-            if (needsAlt) events.Add(Key(0x12, 0, KEYEVENTF_KEYUP));
-            if (needsCtrl) events.Add(Key(0x11, 0, KEYEVENTF_KEYUP));
+            // An upper-case letter is the same physical key as its lower-case form; `VkKeyScan`
+            // reports it as needing Shift only because that is how the character is typed. Adding
+            // Shift for `CTRL+A` would make it `CTRL+SHIFT+A`, which is a different chord — measured
+            // on the probe: `CTRL+A` arrived with a `ShiftKey` press in front of it.
+            if (char.IsLetter(c)) {
+                needsShift = false;
+                key = (ushort)char.ToUpperInvariant(c);
+            }
+
+            if (needsCtrl) events.Add(ScancodedKey(0x11, true));
+            if (needsAlt) events.Add(ScancodedKey(0x12, true));
+            if (needsShift) events.Add(ScancodedKey(0x10, true));
+            if (modifier != 0) events.Add(ScancodedKey(modifier, true));
+            events.Add(ScancodedKey(key, true));
+            events.Add(ScancodedKey(key, false));
+            if (modifier != 0) events.Add(ScancodedKey(modifier, false));
+            if (needsShift) events.Add(ScancodedKey(0x10, false));
+            if (needsAlt) events.Add(ScancodedKey(0x12, false));
+            if (needsCtrl) events.Add(ScancodedKey(0x11, false));
             Send(events.ToArray());
-            sent.Add(c.ToString());
+            sent.Add(modifier == 0 ? c.ToString() : ModifierName(modifier) + "+" + c);
         }
 
         return "sent chord " + chord + " as " + string.Join(" ", sent);
+    }
+
+    /// The name a modifier is reported by, so the report says what was actually pressed.
+    static string ModifierName(ushort modifier) {
+        if (modifier == 0x11) return "CTRL";
+        if (modifier == 0x12) return "ALT";
+        if (modifier == 0x10) return "SHIFT";
+        return "?" + modifier;
+    }
+
+    /// One key, reported the way a real keyboard reports it: with a scan code.
+    ///
+    /// This is not cosmetic. A key sent as a bare virtual key (`wVk` set, `wScan` 0, no
+    /// `KEYEVENTF_SCANCODE`) still raises the key MESSAGE and the message's own modifier flag is
+    /// set, which is why a plain WinForms control sees `Ctrl` and Ctrl+A works there. What it does
+    /// NOT populate is the OS async key state: measured on this machine, `asyncCtrl` was false for
+    /// every event of a `^a` chord while `msgCtrl` was true throughout. An application that polls
+    /// the key state instead of reading the message — which is what a GL canvas like NX's does —
+    /// therefore never sees the modifier, and a chord arrives as a bare `a`.
+    ///
+    /// Sending `KEYEVENTF_SCANCODE` with the scan code `MapVirtualKey` reports makes both readings
+    /// agree, and it is also strictly closer to real hardware: a physical keyboard always carries a
+    /// scan code.
+    static INPUT ScancodedKey(ushort vk, bool down) {
+        uint scan = MapVirtualKey(vk, 0);
+        // Keys with no scan code of their own (a few media/IME keys) still get sent, as a virtual key.
+        if (scan == 0) return Key(vk, 0, down ? 0 : KEYEVENTF_KEYUP);
+        return Key(0, (ushort)scan, KEYEVENTF_SCANCODE | (down ? 0u : KEYEVENTF_KEYUP));
     }
 
     /// Map a SendKeys key name onto a virtual key code.
@@ -702,6 +752,9 @@ public static class Desktop {
     }
 
     [DllImport("user32.dll")] public static extern short VkKeyScan(char ch);
+    /// The scan code a virtual key carries. Needed because a key sent without one does not reach the
+    /// OS async key state, which is what a polling consumer (a GL canvas) reads.
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint mapType);
 
     public static string Foreground() {
         IntPtr hwnd = GetForegroundWindow();
