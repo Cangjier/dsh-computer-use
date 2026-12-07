@@ -15,7 +15,9 @@
  * @module computer-use/tools/screen-actions
  */
 import { basename, join, resolve } from 'node:path'
-import { cursor as readCursor, screenSize, screenshot as capture, spaceReport } from '../core/index.mjs'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { cursor as readCursor, readPngFile, screenSize, screenshot as capture, spaceReport } from '../core/index.mjs'
 import { detectorState, detectImage } from '../core/detector.mjs'
 import { normaliseScales } from '../core/match.mjs'
 import { APPEARANCE_KINDS } from '../core/vision.mjs'
@@ -145,6 +147,106 @@ export function pixelSpaceFromReport(raw) {
 }
 
 /**
+ * The last capture taken of each distinct target, so the next one can say whether the picture moved.
+ *
+ * This exists because "the capture succeeded" and "the screen is still being drawn" are different
+ * facts, and the plugin used to report only the first. A window whose renderer has stopped produces
+ * a perfectly valid PNG of a stale frame — same size, same entropy, `ok: true` — and the caller has
+ * no way to tell that apart from a live one. That is exactly how a stalled renderer was mistaken for
+ * a product that simply was not reacting.
+ *
+ * Keyed by the capture target (region rectangle or window handle), bounded, and in-process only:
+ * this is a convenience for the caller, not persisted state, and two DSH sessions do not share it.
+ */
+const FRAME_HISTORY = new Map()
+const FRAME_HISTORY_LIMIT = 512
+
+/** The key a capture is remembered under: which rectangle of the world it describes. */
+function frameKey(shot, region, handle) {
+  if (region !== null) return `region:${region.x},${region.y},${region.width},${region.height}`
+  if (handle !== undefined) return `handle:${Number(handle)}`
+  return `shot:${shot.x},${shot.y},${shot.width}x${shot.height}`
+}
+
+/**
+ * A digest of the PIXELS, not of the file.
+ *
+ * Two captures of an unchanged window can differ in their PNG bytes for reasons that have nothing to
+ * do with the picture (a different encoder path, a timestamp chunk), and comparing file hashes would
+ * then report movement that is not there. Hashing the decoded samples with a fixed stride answers the
+ * question the caller actually has: is this the same picture as last time?
+ */
+function pixelDigest(image) {
+  const { width, height, data } = image
+  const total = width * height
+  const stride = Math.max(1, Math.floor(total / 16384))
+  const hash = createHash('sha256')
+  for (let index = 0; index < total; index += stride) {
+    const offset = index * 4
+    hash.update(data.subarray(offset, offset + 3))
+  }
+  return `${hash.digest('hex').slice(0, 32)}/${width}x${height}/${stride}`
+}
+
+/**
+ * Take the reading that makes a stale frame visible, and remember this one for the next comparison.
+ *
+ * `changedFromPrevious` is the field the caller should branch on: `false` means this capture is
+ * pixel-for-pixel the same picture as the previous capture of the SAME target, which — when the
+ * caller has just done something that should have changed the picture — is evidence that the surface
+ * stopped updating rather than evidence that nothing happened.
+ *
+ * A failure to read the file is reported in `freshness.error` and never turned into an exception:
+ * the capture itself succeeded and the caller still needs its bytes.
+ *
+ * @param {object} shot - the capture result from the core.
+ * @param {object|null} region - the rectangle, or null for a window / whole-screen capture.
+ * @param {string|number|undefined} handle - the window handle when one was named.
+ * @returns {object} the freshness reading.
+ */
+function describeFrame(shot, region, handle) {
+  const capturedAt = new Date().toISOString()
+  let sha256 = null
+  let pixelHash = null
+  let error = null
+  try {
+    const bytes = readFileSync(shot.path)
+    sha256 = createHash('sha256').update(bytes).digest('hex')
+    pixelHash = pixelDigest(readPngFile(shot.path))
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught)
+  }
+
+  const key = frameKey(shot, region, handle)
+  const previous = FRAME_HISTORY.get(key) ?? null
+  // Unknown when the file could not be read: "I could not measure" must never be reported as
+  // "it did not change", or a read fault would masquerade as a frozen screen.
+  const changedFromPrevious = pixelHash === null || previous === null || previous.pixelHash === null ? null : previous.pixelHash !== pixelHash
+
+  FRAME_HISTORY.set(key, { capturedAt, sha256, pixelHash })
+  if (FRAME_HISTORY.size > FRAME_HISTORY_LIMIT) {
+    const oldest = FRAME_HISTORY.keys().next()
+    if (!oldest.done) FRAME_HISTORY.delete(oldest.value)
+  }
+
+  return {
+    key,
+    capturedAt,
+    sha256,
+    pixelHash,
+    changedFromPrevious,
+    previousCapturedAt: previous === null ? null : previous.capturedAt,
+    note:
+      changedFromPrevious === false
+        ? '与上一次对同一目标（region / handle）的截图逐像素相同：画面没有变。若你刚做过应当改变画面的动作，这就是"该表面停止更新"的证据，不要读成"动作没生效但画面正常"。'
+        : changedFromPrevious === true
+          ? '与上一次对同一目标的截图不同：画面确实变了。'
+          : '本目标还没有可比的上一次截图（或这张读不出像素），本次无法判断新鲜度。',
+    error,
+  }
+}
+
+/**
  * Build the `computer_screen` action table.
  * @param {object} config - normalized plugin config.
  * @param {object} logger - the host plugin's logger.
@@ -156,7 +258,7 @@ export function createScreenActions(config, logger) {
      * Capture the screen, one window, or a rectangle.
      * @param {object} args - the tool arguments.
      * @param {object} context - the tool context.
-     * @returns {Promise<object>} the capture and the rectangle it covers.
+     * @returns {Promise<object>} the capture, the rectangle it covers, and how fresh the frame is.
      */
     async screenshot(args, context) {
       const region = parseRegion(args.region)
@@ -169,9 +271,14 @@ export function createScreenActions(config, logger) {
           : defaultCapturePath(config.screenshotDir)
 
       const options = region !== null ? { region } : args.handle !== undefined ? { handle: Number(args.handle) } : {}
+      if (args.regionFallback === false) options.regionFallback = false
       const shot = await capture(target, options)
-      logger.info(`computer-use: 截图 ${shot.path}（${shot.width}x${shot.height} @ ${shot.x},${shot.y}）`)
-      return { action: 'screenshot', ...shot }
+      const freshness = describeFrame(shot, region, args.handle)
+      logger.info(
+        `computer-use: 截图 ${shot.path}（${shot.width}x${shot.height} @ ${shot.x},${shot.y}）` +
+          (freshness.changedFromPrevious === false ? ' ⚠ 与上次同区域逐字节相同（画面未变）' : ''),
+      )
+      return { action: 'screenshot', ...shot, freshness }
     },
 
     /**

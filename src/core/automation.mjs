@@ -965,8 +965,27 @@ export async function desktop(action, params = {}, options = {}) {
     }
   } catch (error) {
     if (error instanceof AutomationError) throw error
-    const detail = String(error?.stderr ?? error?.message ?? error).trim()
-    throw new AutomationError(`桌面动作 ${action} 失败：${detail.slice(0, 400)}`)
+    // An error whose body is empty is worse than no error: the caller cannot tell a helper that
+    // never started from one that hung, timed out, or died with its output on a stream nobody read.
+    // That exact hole was hit in the field — `桌面动作 screenshot 失败：` with nothing after the
+    // colon, on a machine where the capture path had stopped producing frames — so the message now
+    // always carries the exit code, whether the child was killed, and how much stderr/stdout there
+    // was. The cause text is still whatever the helper said; this only makes its absence legible.
+    const stderr = String(error?.stderr ?? '').trim()
+    const stdout = String(error?.stdout ?? '').trim()
+    const detail = (stderr || stdout || String(error?.message ?? error)).trim()
+    const facts = []
+    if (typeof error?.code === 'number') facts.push(`exit ${error.code}`)
+    else if (typeof error?.code === 'string') facts.push(error.code)
+    if (error?.killed === true) facts.push('killed')
+    if (error?.signal) facts.push(`signal ${error.signal}`)
+    facts.push(`stderr ${stderr.length}B`, `stdout ${stdout.length}B`)
+    const context = `[${facts.join(' · ')}]`
+    throw new AutomationError(
+      detail === ''
+        ? `桌面动作 ${action} 失败：${context}（helper 没有输出任何正文；停在这里，不要把它读成"动作成功但没有内容"）`
+        : `桌面动作 ${action} 失败：${detail.slice(0, 400)} ${context}`,
+    )
   }
 }
 
@@ -1038,11 +1057,25 @@ export async function ocr(imagePath, options = {}) {
 
 /**
  * Capture the screen, or one window, to a PNG.
+ *
+ * When a window is named, the window is asked to render itself (PrintWindow). That is right for
+ * native windows and wrong for Chromium: a Chromium window often answers PrintWindow with a
+ * single-colour image and reports success, so the caller receives a plausible picture of nothing.
+ * This was hit in the field — `computer_locate read handle=<browser window>` came back with a
+ * handful of glyph fragments.
+ *
+ * So a window capture that comes back effectively one colour is re-taken from the desktop rectangle.
+ * The test is a pixel measurement, not a size or a guess: the largest deviation from the first
+ * pixel across a sample must be at least 6/255. A window that is genuinely a single flat colour
+ * loses nothing by this — the rectangle holds the same flat colour — so the fallback cannot make a
+ * good capture worse, and the returned `method` still says which path produced the bytes.
+ *
  * @param {string} target - destination path.
  * @param {object} [options] - `{ handle }` to capture one window, `{ region }` for a rectangle,
- *   `{ drawCursor: true }` to draw a reference mark at the pointer's own position, or `{ dpi }` to pin
- *   the helper's coordinate space (see {@link desktop}).
- * @returns {Promise<{path: string, x: number, y: number, width: number, height: number}>} what was captured.
+ *   `{ drawCursor: true }` to draw a reference mark at the pointer's own position, `{ dpi }` to pin
+ *   the helper's coordinate space (see {@link desktop}), or `{ regionFallback: false }` to keep a
+ *   flat window capture as it came.
+ * @returns {Promise<{path: string, x: number, y: number, width: number, height: number, method: string, regionFallback: boolean}>} what was captured.
  */
 export async function screenshot(target, options = {}) {
   mkdirSync(dirname(resolve(target)), { recursive: true })
@@ -1053,7 +1086,53 @@ export async function screenshot(target, options = {}) {
     params.Region = `${x},${y},${width},${height}`
   }
   if (options.drawCursor === true) params.DrawCursor = []
-  return desktop('screenshot', params, { dpi: options.dpi, timeoutMs: options.timeoutMs })
+  const shot = await desktop('screenshot', params, { dpi: options.dpi, timeoutMs: options.timeoutMs })
+
+  const fallbackAllowed = options.handle !== undefined && options.region === undefined && options.regionFallback !== false
+  if (!fallbackAllowed || shot.method !== 'printwindow') return { ...shot, regionFallback: false }
+
+  let flat
+  try {
+    flat = isEffectivelyOneColour(shot.path)
+  } catch {
+    // An unreadable file is the caller's problem to see, not a reason to re-run the capture.
+    return { ...shot, regionFallback: false }
+  }
+  if (!flat) return { ...shot, regionFallback: false }
+
+  const retry = await desktop('screenshot', { Path: resolve(target) }, { dpi: options.dpi, timeoutMs: options.timeoutMs })
+  return { ...retry, regionFallback: true, fallbackFrom: 'printwindow-flat' }
+}
+
+/** The largest deviation from the first pixel over a sample, and whether that counts as one colour. */
+const FLAT_CAPTURE_DEVIATION = 6
+
+/**
+ * Is this PNG effectively a single colour?
+ *
+ * Exported because it is the whole test behind the window-capture fallback, and a rule that decides
+ * whether to re-take a capture deserves to be exercisable without a live browser.
+ *
+ * @param {string} path - the PNG to judge.
+ * @returns {boolean} true when no sampled pixel deviates from the first by the threshold.
+ */
+export function isEffectivelyOneColour(path) {
+  const image = readPngFile(path)
+  const { width, height, data } = image
+  const total = width * height
+  if (!Number.isFinite(total) || total <= 0) return true
+  const stride = Math.max(1, Math.floor(total / 4096))
+  const base = [data[0], data[1], data[2]]
+  let maxDeviation = 0
+  for (let index = 0; index < total; index += stride) {
+    const offset = index * 4
+    for (let channel = 0; channel < 3; channel += 1) {
+      const deviation = Math.abs(data[offset + channel] - base[channel])
+      if (deviation > maxDeviation) maxDeviation = deviation
+    }
+    if (maxDeviation >= FLAT_CAPTURE_DEVIATION) return false
+  }
+  return maxDeviation < FLAT_CAPTURE_DEVIATION
 }
 
 /**

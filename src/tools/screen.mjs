@@ -28,13 +28,18 @@ export function createScreenTool(actions) {
       handle: {
         type: 'string',
         description:
-          'screenshot: capture this window instead of the screen. Mutually exclusive with "region". Screenshots of a window use its own frame, not how it looks on the desktop.',
+          'screenshot: capture this window instead of the screen. Mutually exclusive with "region". Screenshots of a window use its own frame, not how it looks on the desktop. A window whose PrintWindow answer is effectively one colour (Chromium does this) is re-taken from the desktop rectangle and reports regionFallback: true.',
       },
       region: {
         type: ['string', 'object'],
         additionalProperties: true,
         description:
           'screenshot: capture only this screen rectangle, as "x,y,width,height" or {x,y,width,height}. Mutually exclusive with "handle".',
+      },
+      regionFallback: {
+        type: 'boolean',
+        description:
+          'screenshot with "handle": whether a flat window capture may be re-taken from the desktop rectangle. Default true. Pass false to keep the window\'s own (flat) frame.',
       },
       cwd: CWD_PROPERTY,
       text: {
