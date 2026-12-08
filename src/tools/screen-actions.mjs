@@ -272,6 +272,12 @@ export function createScreenActions(config, logger) {
 
       const options = region !== null ? { region } : args.handle !== undefined ? { handle: Number(args.handle) } : {}
       if (args.regionFallback === false) options.regionFallback = false
+      if (args.source !== undefined && args.source !== null) {
+        if (typeof args.source !== 'string' || !['auto', 'window', 'screen'].includes(args.source)) {
+          throw new ComputerUseError('computer_screen screenshot: "source" 只能是 auto、window 或 screen。')
+        }
+        options.source = args.source
+      }
       const shot = await capture(target, options)
       const freshness = describeFrame(shot, region, args.handle)
       logger.info(

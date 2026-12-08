@@ -1058,27 +1058,87 @@ export async function ocr(imagePath, options = {}) {
 /**
  * Capture the screen, or one window, to a PNG.
  *
- * When a window is named, the window is asked to render itself (PrintWindow). That is right for
- * native windows and wrong for Chromium: a Chromium window often answers PrintWindow with a
- * single-colour image and reports success, so the caller receives a plausible picture of nothing.
- * This was hit in the field — `computer_locate read handle=<browser window>` came back with a
- * handful of glyph fragments.
+ * Two different pictures can be wanted from the same window, and they are not interchangeable:
  *
- * So a window capture that comes back effectively one colour is re-taken from the desktop rectangle.
- * The test is a pixel measurement, not a size or a guess: the largest deviation from the first
- * pixel across a sample must be at least 6/255. A window that is genuinely a single flat colour
- * loses nothing by this — the rectangle holds the same flat colour — so the fallback cannot make a
- * good capture worse, and the returned `method` still says which path produced the bytes.
+ * - `source: 'window'` (the historical default for a handle) asks the window to render itself
+ *   (PrintWindow). The window paints what it owns, which for a native window is everything.
+ * - `source: 'screen'` takes the window's rectangle off the screen DC, so it captures the composited
+ *   result — including anything layered on top by the compositor or drawn after the window's own
+ *   paint. A transient overlay, a highlight drawn by a separate layered window, or a floating
+ *   toolbar drawn by the graphics driver appears here and does NOT appear in the window's own paint.
+ *   In exchange, it can also capture other windows that happen to be over that rectangle, so the
+ *   result is checked for occlusion and the finding is reported rather than hidden.
+ *
+ * `source: 'auto'` keeps the historic behaviour and adds one repair: a window capture that comes
+ * back effectively one colour is re-taken from the desktop rectangle. The test is a pixel
+ * measurement, not a size or a guess: the largest deviation from the first pixel across a sample must
+ * be at least 6/255. A window that is genuinely a single flat colour loses nothing by this — the
+ * rectangle holds the same flat colour — so the fallback cannot make a good capture worse.
+ *
+ * The returned `method` (: `printwindow` | `copyfromscreen`) and `source` say which path produced the
+ * bytes, so a comparison between two captures can always be checked against how each was taken.
  *
  * @param {string} target - destination path.
  * @param {object} [options] - `{ handle }` to capture one window, `{ region }` for a rectangle,
+ *   `{ source: 'auto'|'window'|'screen' }` to choose which of the two pictures is wanted,
  *   `{ drawCursor: true }` to draw a reference mark at the pointer's own position, `{ dpi }` to pin
  *   the helper's coordinate space (see {@link desktop}), or `{ regionFallback: false }` to keep a
  *   flat window capture as it came.
- * @returns {Promise<{path: string, x: number, y: number, width: number, height: number, method: string, regionFallback: boolean}>} what was captured.
+ * @returns {Promise<object>} the capture, plus `method`, `source`, `regionFallback`, and for
+ *   `source: 'screen'` an `occlusion` finding.
  */
 export async function screenshot(target, options = {}) {
   mkdirSync(dirname(resolve(target)), { recursive: true })
+  const source = options.source ?? 'auto'
+  if (!['auto', 'window', 'screen'].includes(source)) {
+    throw new AutomationError(`screenshot 的 source 只能是 auto / window / screen，收到 ${JSON.stringify(options.source)}`)
+  }
+
+  // `source: 'screen'` with a handle: resolve the window's rectangle and take it off the screen.
+  if (source === 'screen' && options.handle !== undefined && options.region === undefined) {
+    const window = await windowByHandle(options.handle)
+    if (window === null) throw new AutomationError(`找不到句柄为 ${options.handle} 的窗口，无法按屏幕矩形取图`)
+    const region = {
+      x: Number(window.x ?? 0),
+      y: Number(window.y ?? 0),
+      width: Number(window.width ?? 0),
+      height: Number(window.height ?? 0),
+    }
+    if (!(region.width > 0) || !(region.height > 0)) throw new AutomationError(`窗口 ${options.handle} 没有面积，无法取图：${region.width}x${region.height}`)
+    const params = { Path: resolve(target), Region: `${region.x},${region.y},${region.width},${region.height}` }
+    if (options.drawCursor === true) params.DrawCursor = []
+    const shot = await desktop('screenshot', params, { dpi: options.dpi, timeoutMs: options.timeoutMs })
+
+    // What is on top of the middle of that rectangle decides whether the bytes are this window's.
+    // Reported, never hidden: a screen capture of a covered window is a picture of the thing on top.
+    let occlusion = null
+    try {
+      const centre = { x: region.x + Math.round(region.width / 2), y: region.y + Math.round(region.height / 2) }
+      const owner = await desktop('atpoint', { X: centre.x, Y: centre.y })
+      const ownerHandle = owner.handle === undefined ? null : Number(owner.handle)
+      const covered = ownerHandle !== null && ownerHandle !== Number(options.handle)
+      occlusion = {
+        checkedAt: centre,
+        centreOwner: ownerHandle === null ? null : { handle: ownerHandle, title: owner.title ?? null },
+        covered,
+        note: covered
+          ? `屏幕合成取图，但该窗口矩形中心现在属于 ${ownerHandle}（"${owner.title ?? ''}"），所以这张图里可能有它。要让这张图确定是目标窗口的，先把它置前。`
+          : '屏幕合成取图，窗口矩形中心仍属于目标窗口。',
+      }
+    } catch (error) {
+      occlusion = { checkedAt: null, centreOwner: null, covered: null, note: `遮挡检查失败：${error instanceof Error ? error.message : String(error)}` }
+    }
+
+    return {
+      ...shot,
+      source: 'screen',
+      requestedSource: source,
+      region,
+      regionFallback: false,
+      occlusion,
+    }
+  }
+
   const params = { Path: resolve(target) }
   if (options.handle !== undefined) params.X = options.handle
   if (options.region !== undefined) {
@@ -1088,20 +1148,25 @@ export async function screenshot(target, options = {}) {
   if (options.drawCursor === true) params.DrawCursor = []
   const shot = await desktop('screenshot', params, { dpi: options.dpi, timeoutMs: options.timeoutMs })
 
-  const fallbackAllowed = options.handle !== undefined && options.region === undefined && options.regionFallback !== false
-  if (!fallbackAllowed || shot.method !== 'printwindow') return { ...shot, regionFallback: false }
+  // An explicit 'window' request means the caller wants the window's own paint and nothing else:
+  // no repair, because a flat frame is then an answer rather than a failure.
+  const fallbackAllowed =
+    source === 'auto' && options.handle !== undefined && options.region === undefined && options.regionFallback !== false
+  if (!fallbackAllowed || shot.method !== 'printwindow') {
+    return { ...shot, source: options.region !== undefined ? 'region' : options.handle !== undefined ? 'window' : 'screen', requestedSource: source, regionFallback: false }
+  }
 
   let flat
   try {
     flat = isEffectivelyOneColour(shot.path)
   } catch {
     // An unreadable file is the caller's problem to see, not a reason to re-run the capture.
-    return { ...shot, regionFallback: false }
+    return { ...shot, source: 'window', requestedSource: source, regionFallback: false }
   }
-  if (!flat) return { ...shot, regionFallback: false }
+  if (!flat) return { ...shot, source: 'window', requestedSource: source, regionFallback: false }
 
   const retry = await desktop('screenshot', { Path: resolve(target) }, { dpi: options.dpi, timeoutMs: options.timeoutMs })
-  return { ...retry, regionFallback: true, fallbackFrom: 'printwindow-flat' }
+  return { ...retry, source: 'screen', requestedSource: source, regionFallback: true, fallbackFrom: 'printwindow-flat' }
 }
 
 /** The largest deviation from the first pixel over a sample, and whether that counts as one colour. */

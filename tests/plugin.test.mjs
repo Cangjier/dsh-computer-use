@@ -140,6 +140,9 @@ test('every action rejects a malformed call from its arguments, without touching
     ['computer_ocr_read', 'read', { image: EXISTING_FILE, region: '0,0,10,10' }, /PNG/],
     ['computer_ocr_read', 'read', { image: EXISTING_FILE, region: '0,0,10' }, /region/],
     ['computer_screen', 'screenshot', { handle: 1, region: '1,2,3,4' }, /请二选一/],
+    // A bad capture source is refused from the arguments alone, before any capture is taken.
+    ['computer_screen', 'screenshot', { handle: 1, source: 'nope' }, /"source" 只能是/],
+    ['computer_screen', 'screenshot', { handle: 1, source: 7 }, /"source" 只能是/],
     ['computer_screen', 'structure', { templates: 'icon.png' }, /需要数组/],
     ['computer_screen', 'structure', { templates: [{}] }, /"path"/],
     ['computer_screen', 'structure', { templates: [{ path: 'icon.png', minScore: 2 }] }, /0\.\.1/],

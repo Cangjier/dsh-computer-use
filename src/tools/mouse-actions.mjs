@@ -402,7 +402,7 @@ export function createMouseActions(config, logger) {
           pointer,
           note:
             code === 'NOTHING_CHANGED'
-              ? '按钮按下、走过、抬起都执行了，但这段画面一个像素都没变：应用没有把这个手势当成拖拽。检查起点是否真的落在图元上、目标是否允许被拖动。'
+              ? '按钮按下、走过、抬起都执行了，但这段画面一个像素都没变。这有两种可能，本读数分不出哪一种：(a) 应用把这个手势当成了别的东西（或不接受合成输入）；(b) 应用照常处理了它，但目标本身在这段区域没有可见变化 —— 例如画布上没有可拖动的东西、或该控件只在别处显示状态。path 里每一段 requested==observed 说明指针走到了位；要分辨 (a) 与 (b)，换一个"对着拖拽有可见响应"的目标做同一次 drag，或在真实窗口上用硬件鼠标做同一动作。不要只凭这段零变化就断定输入没送达。'
               : '这次拖拽没有执行完，画面差分只是附带信息，不要当作证据。失败原因码在 failureCode 里。',
         }
         logger.info(`computer-use: drag 失败 ${code}（变化像素 ${change.changed}/${change.total}）`)
@@ -410,6 +410,12 @@ export function createMouseActions(config, logger) {
       }
 
       const unchanged = change.changed === 0
+      // Whether the INPUT arrived is a separate question from whether the PICTURE moved, and the
+      // per-segment trail already answers the first one: every waypoint compared requested with the
+      // position the desktop reported back. Reporting it separately stops the two being conflated.
+      const segments = Array.isArray(outcome.path) ? outcome.path : []
+      const arrivedSegments = segments.filter((entry) => entry?.arrived === true).length
+      const inputArrived = segments.length > 0 && arrivedSegments === segments.length
       const result = {
         action: 'drag',
         ok: !unchanged,
@@ -427,10 +433,12 @@ export function createMouseActions(config, logger) {
         released: outcome.released,
         endedAt: outcome.endedAt,
         path: outcome.path,
+        inputArrived,
+        waypointsArrived: `${arrivedSegments}/${segments.length}`,
         evidence,
         pointer,
         note: unchanged
-          ? '手势本身执行了（按下→分段移动→抬起），但 region/handle 这块画面一个像素都没变，所以没有证据说明应用接收了这次拖拽。'
+          ? `输入层已送达（${arrivedSegments}/${segments.length} 个落点 requested==observed，按钮已抬起），但这块画面一个像素都没变。这不等于应用忽略了手势：目标可能本来就没有可见变化。要判定是"应用不理会"还是"没什么可显示"，换一个对拖拽有可见响应的目标做同一次 drag 来对照。`
           : 'ok=true 只代表按钮按下、走过、抬起并且这段画面确实变了；变的是不是你想要的那个图元，仍然要由调用者看着证据判断。',
       }
       logger.info(

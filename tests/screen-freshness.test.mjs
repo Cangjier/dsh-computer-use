@@ -124,9 +124,29 @@ test('the screenshot schema documents the additive fields without changing the r
   assert.deepEqual(tool.parameters.required, ['action'], 'no new required argument was introduced')
   assert.ok(tool.parameters.properties.regionFallback !== undefined, 'regionFallback must be declared')
   assert.equal(tool.parameters.properties.regionFallback.type, 'boolean')
+  // The capture source is a new, explicitly enumerated knob; the two pictures it selects between
+  // are not interchangeable, so the enum is part of the contract.
+  assert.ok(tool.parameters.properties.source !== undefined, 'source must be declared')
+  assert.deepEqual(tool.parameters.properties.source.enum, ['auto', 'window', 'screen'])
   // The existing arguments keep their exact shape: this change is additive only.
   assert.equal(tool.parameters.properties.handle.type, 'string')
   assert.equal(tool.parameters.properties.path.type, 'string')
   assert.ok(Array.isArray(tool.parameters.properties.region.type))
   assert.ok(existsSync(join(process.cwd(), 'src', 'tools', 'screen.mjs')))
+})
+
+test('drag reports whether the input arrived, separately from whether the picture moved', async () => {
+  const defs = toolDefinitions(normalizeConfig({}), logger)
+  const mouse = defs.find((d) => d.name === 'computer_mouse')
+  assert.ok(mouse.parameters.properties.action.enum.includes('drag'))
+
+  // The resident enum line is length-budgeted, so the delivery reading is documented in the guide's
+  // detail entry rather than there. Assert against the registry, which is what computer_guide reads.
+  const { REGISTRY } = await import('../src/tools/registry.mjs')
+  const entry = REGISTRY.computer_mouse.actions.drag
+  assert.match(entry.returns, /inputArrived/, 'the documented return shape must name the delivery reading')
+  assert.match(entry.returns, /waypointsArrived/)
+  const all = entry.gotchas.join('\n')
+  assert.match(all, /NOTHING_CHANGED/)
+  assert.match(all, /cannot be told apart/, 'the guide must not claim the app ignored a dead-pixel drag')
 })

@@ -41,6 +41,12 @@ export function createScreenTool(actions) {
         description:
           'screenshot with "handle": whether a flat window capture may be re-taken from the desktop rectangle. Default true. Pass false to keep the window\'s own (flat) frame.',
       },
+      source: {
+        type: 'string',
+        enum: ['auto', 'window', 'screen'],
+        description:
+          'screenshot with "handle": which picture to take. "auto" (default) asks the window to render itself and repairs a flat answer from the screen. "window" takes the window\'s own paint only. "screen" takes the window rectangle off the screen, which is the only one of the two that shows transient overlays and highlights layered on top — and it reports an "occlusion" finding when something else now covers that rectangle.',
+      },
       cwd: CWD_PROPERTY,
       text: {
         type: 'boolean',
