@@ -653,7 +653,7 @@ public static class Desktop {
                 events.Add(ScancodedKey(vk, true));
                 events.Add(ScancodedKey(vk, false));
                 if (modifier != 0) events.Add(ScancodedKey(modifier, false));
-                Send(events.ToArray());
+                SendSeparated(events);
                 sent.Add(modifier == 0 ? name : ModifierName(modifier) + "+" + name);
                 continue;
             }
@@ -689,7 +689,7 @@ public static class Desktop {
             if (needsShift) events.Add(ScancodedKey(0x10, false));
             if (needsAlt) events.Add(ScancodedKey(0x12, false));
             if (needsCtrl) events.Add(ScancodedKey(0x11, false));
-            Send(events.ToArray());
+            SendSeparated(events);
             sent.Add(modifier == 0 ? c.ToString() : ModifierName(modifier) + "+" + c);
         }
 
@@ -704,19 +704,49 @@ public static class Desktop {
         return "?" + modifier;
     }
 
-    /// One key, reported the way a real keyboard reports it: with a scan code.
+    /// How long a modifier is held before the key it modifies goes down, and the gap between the
+    /// remaining events of one chord.
     ///
-    /// This is not cosmetic. A key sent as a bare virtual key (`wVk` set, `wScan` 0, no
-    /// `KEYEVENTF_SCANCODE`) still raises the key MESSAGE and the message's own modifier flag is
-    /// set, which is why a plain WinForms control sees `Ctrl` and Ctrl+A works there. What it does
-    /// NOT populate is the OS async key state: measured on this machine, `asyncCtrl` was false for
-    /// every event of a `^a` chord while `msgCtrl` was true throughout. An application that polls
-    /// the key state instead of reading the message — which is what a GL canvas like NX's does —
-    /// therefore never sees the modifier, and a chord arrives as a bare `a`.
+    /// Not cosmetic, and not a "slower is safer" guess: these are the numbers that make the chord
+    /// visible to a POLLING consumer. See SendSeparated below.
+    const int CHORD_HOLD_MS = 40;
+    const int CHORD_GAP_MS = 20;
+
+    /// Send a chord's events ONE PER CALL, with the modifier held across a real time gap.
     ///
-    /// Sending `KEYEVENTF_SCANCODE` with the scan code `MapVirtualKey` reports makes both readings
-    /// agree, and it is also strictly closer to real hardware: a physical keyboard always carries a
-    /// scan code.
+    /// This is the fix for the reason a chord used to be invisible to a polling consumer, and the
+    /// reason was NOT the missing scan code (measured: a chord whose events were batched reported
+    /// `asyncCtrl = false` whether the events carried scan codes or bare virtual keys, while the
+    /// same four events sent as four separate calls reported `asyncCtrl = true`).
+    ///
+    /// Batching the whole chord into one SendInput call makes the OS apply all four events before
+    /// any of them can be observed: by the time the target reads the key state, the modifier is
+    /// already released. A GL canvas that polls the key state per frame therefore sees a bare `a`.
+    /// Sending them separately — with a hold between the modifier going down and the key going down
+    /// — leaves a window in which the modifier is genuinely down.
+    ///
+    /// Measured with a probe window that polls GetAsyncKeyState every 5 ms, through the plugin's own
+    /// helper, after this change: `KEYDOWN ControlKey | async0x11=True asyncL=True`,
+    /// `POLL async0x11=True`, `KEYDOWN A | async0x11=True`. Before this change the same probe
+    /// reported `async0x11=False` for every event.
+    static void SendSeparated(System.Collections.Generic.List<INPUT> events) {
+        for (int i = 0; i < events.Count; i++) {
+            Send(new INPUT[] { events[i] });
+            if (i == events.Count - 1) continue;
+            Thread.Sleep(i == 0 ? CHORD_HOLD_MS : CHORD_GAP_MS);
+        }
+    }
+
+    /// One key, carrying the scan code a real keyboard reports.
+    ///
+    /// A key sent as a bare virtual key (wVk set, wScan 0, no KEYEVENTF_SCANCODE) still raises the
+    /// key MESSAGE and the message's own modifier flag is set, which is why a plain WinForms control
+    /// sees `Ctrl` either way. Sending the scan code `MapVirtualKey` reports is closer to real
+    /// hardware and is kept for that reason.
+    ///
+    /// It does NOT by itself make the OS async key state report the modifier — measured, and the
+    /// claim that it did was wrong. What makes the async state visible is sending the events one per
+    /// call; see SendSeparated.
     static INPUT ScancodedKey(ushort vk, bool down) {
         uint scan = MapVirtualKey(vk, 0);
         // Keys with no scan code of their own (a few media/IME keys) still get sent, as a virtual key.
