@@ -65,7 +65,9 @@ test('a capture reports freshness, and a second capture of the SAME target says 
   }
 
   assert.equal(typeof first.freshness, 'object', 'every capture must carry a freshness reading')
-  assert.match(first.freshness.key, /^region:0,0,64,48$/, 'the key names the target that was captured')
+  // The key names the target AND the resolved source: a rectangle taken from the screen is
+  // `region:<rect>:region`, and a rectangle is never comparable with a window's own paint.
+  assert.match(first.freshness.key, /^region:0,0,64,48:region$/, 'the key names the target and how it was taken')
   assert.equal(first.freshness.changedFromPrevious, null, 'the first capture of a target has nothing to compare with')
   assert.equal(first.freshness.previousCapturedAt, null)
   assert.match(first.freshness.pixelHash, /^[0-9a-f]{32}\/64x48\/\d+$/, 'the pixel digest carries its geometry')
@@ -117,6 +119,43 @@ test('a flat capture is not treated as flat when the deviation is below the samp
   }
   const path = writePngFile(join(scratch, 'nearly-flat.png'), image)
   assert.equal(isEffectivelyOneColour(path), true, 'a 1/255 dither is still a flat capture')
+})
+
+test('the freshness key carries the capture source, so two sources never compare against each other', async (t) => {
+  const defs = toolDefinitions(normalizeConfig({}), logger)
+  const screen = defs.find((d) => d.name === 'computer_screen')
+  const win = defs.find((d) => d.name === 'computer_window')
+  const context = { cwd: scratch, config: normalizeConfig({}), logger }
+
+  let fg
+  try {
+    fg = await win.execute({ action: 'foreground' }, context)
+  } catch (error) {
+    t.skip(`no interactive desktop: ${error instanceof Error ? error.message : String(error)}`)
+    return
+  }
+  const handle = String(fg.handle)
+
+  // 1. A screen-composited capture of the window.
+  const first = await screen.execute({ action: 'screenshot', handle, source: 'screen' }, context)
+  assert.match(first.freshness.key, /:screen$/, 'the resolved source is part of the key')
+
+  // 2. The SAME window through its own paint is a different picture by construction, so it must not
+  //    be compared with (1) — that comparison was the reported defect.
+  const other = await screen.execute({ action: 'screenshot', handle, source: 'window' }, context)
+  assert.match(other.freshness.key, /:window$/)
+  assert.notEqual(other.freshness.key, first.freshness.key, 'two sources must not share a history key')
+  assert.equal(other.freshness.previousCapturedAt, null, 'another source has no comparable predecessor')
+
+  // 3. A second screen capture must compare against (1), not against (2).
+  const again = await screen.execute({ action: 'screenshot', handle, source: 'screen' }, context)
+  assert.equal(again.freshness.key, first.freshness.key)
+  assert.equal(again.freshness.previousCapturedAt, first.freshness.capturedAt, 'only the same source is compared')
+  assert.equal(
+    again.freshness.changedFromPrevious,
+    again.freshness.pixelHash !== first.freshness.pixelHash,
+    'and the verdict is still derived from the two digests',
+  )
 })
 
 test('the screenshot schema documents the additive fields without changing the required set', () => {

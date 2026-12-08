@@ -155,17 +155,39 @@ export function pixelSpaceFromReport(raw) {
  * no way to tell that apart from a live one. That is exactly how a stalled renderer was mistaken for
  * a product that simply was not reacting.
  *
- * Keyed by the capture target (region rectangle or window handle), bounded, and in-process only:
- * this is a convenience for the caller, not persisted state, and two DSH sessions do not share it.
+ * Keyed by the capture target AND the capture source, bounded, and in-process only: this is a
+ * convenience for the caller, not persisted state, and two DSH sessions do not share it.
  */
 const FRAME_HISTORY = new Map()
 const FRAME_HISTORY_LIMIT = 512
 
-/** The key a capture is remembered under: which rectangle of the world it describes. */
+/**
+ * The key a capture is remembered under: which rectangle of the world it describes, and how it was
+ * taken.
+ *
+ * The source has to be part of the identity, not a detail beside it. Two captures of the same window
+ * taken different ways are two different pictures by construction — the window's own paint does not
+ * contain what the compositor layered on top — so comparing across them reports "changed" for a
+ * reason that has nothing to do with the screen. Measured before this was fixed: `handle:1639554`
+ * captured with `source:"screen"` and then with `source:"window"` produced the same key, and the
+ * second capture reported `changedFromPrevious: true` purely because the method differed.
+ *
+ * The key uses the RESOLVED source the core reports (`shot.source`), not the requested one, because
+ * that is what decides which bytes arrived: an `auto` request that had to fall back from the window
+ * paint to the screen is an `screen` capture and must be remembered as one.
+ *
+ * @param {object} shot - the capture result from the core, whose `source` names the resolved path.
+ * @param {object|null} region - the rectangle, or null for a window / whole-screen capture.
+ * @param {string|number|undefined} handle - the window handle when one was named.
+ * @returns {string} the history key.
+ */
 function frameKey(shot, region, handle) {
-  if (region !== null) return `region:${region.x},${region.y},${region.width},${region.height}`
-  if (handle !== undefined) return `handle:${Number(handle)}`
-  return `shot:${shot.x},${shot.y},${shot.width}x${shot.height}`
+  let target
+  if (region !== null) target = `region:${region.x},${region.y},${region.width},${region.height}`
+  else if (handle !== undefined) target = `handle:${Number(handle)}`
+  else target = `shot:${shot.x},${shot.y},${shot.width}x${shot.height}`
+  const source = typeof shot.source === 'string' && shot.source !== '' ? shot.source : 'unknown'
+  return `${target}:${source}`
 }
 
 /**
