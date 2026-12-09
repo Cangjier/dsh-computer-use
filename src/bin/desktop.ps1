@@ -59,7 +59,17 @@ param(
   # switch syntax is what decides it. Modelling it as a value-taking parameter would be a lie about a
   # flag that has no value.
   [switch]$DrawCursor,
-  [ValidateSet('default', 'unaware', 'system', 'permonitor', 'permonitorv2')][string]$Dpi = 'default'
+  [ValidateSet('default', 'unaware', 'system', 'permonitor', 'permonitorv2')][string]$Dpi = 'default',
+  # Only `click` and `verify-input` read this. -1 means "not given": a 0 gap is a legitimate request
+  # (press and release back to back), so zero cannot double as the sentinel.
+  [int]$GapMs = -1,
+  # pointtree: also list the neighbouring top-level windows, so a near miss can be told from a hit
+  # on the wrong window. Not named -Verbose: that is a PowerShell common parameter and shadowing it
+  # inside a script is a trap for whoever calls this next.
+  [switch]$Wide,
+  # clear-path: actually minimize the shell overlays that are covering the point. Without it the
+  # action only reports, which is the safe direction for a thing that hides windows.
+  [switch]$Act
 )
 
 $ErrorActionPreference = 'Stop'
@@ -183,6 +193,15 @@ public static class Desktop {
     [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    /// Ask the window itself to render into a DC, instead of copying whatever the screen shows there.
+    ///
+    /// This is the only way to read a window's real content when the screen does not hold it: an
+    /// occluded window, a window partly past the edge of the desktop, and a desktop whose screen DC is
+    /// being served from a cached surface all look identical through CopyFromScreen (which copies the
+    /// desktop, not the window), and all three come back correct through this call. PW_RENDERFULLCONTENT
+    /// (2) is what makes it work for windows that draw through DWM composition; without it those come
+    /// back black.
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int index);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
@@ -237,36 +256,39 @@ public static class Desktop {
         return info.xHotspot + "," + info.yHotspot;
     }
 
-    /// Draw the system arrow into a bitmap whose origin is the captured region's top-left.
+    /// Draw a symmetric reference mark into a bitmap whose origin is the captured region's top-left.
     ///
     /// `x,y` are screen coordinates, so the mark lands at the same point the pointer occupies: the
     /// difference between this capture and a clean one is a picture of where the pointer is *as the
-    /// capture pipeline sees it*. The hot spot is subtracted because the arrow's bitmap starts at the
-    /// pixel before its tip.
+    /// capture pipeline sees it*.
+    ///
+    /// The mark is a square centred on the point, not the system arrow. That is deliberate and it is a
+    /// correction: the arrow is drawn from its hot spot, but its *shape* is not symmetric about it — the
+    /// tip sits at the top-left corner and the body extends right and down — so the centroid of the
+    /// changed pixels lands about (5.5, 12) px away from the point that was asked for. Calibration
+    /// measures that centroid, so with the arrow the measurement reported a capture-origin error that
+    /// was really the arrow's own asymmetry: (5.56, 12.14) px, unchanged by capture path, which is what
+    /// gave it away. An odd-sided square has its centroid on the point, so what calibration reports is
+    /// the pipeline and nothing else.
     ///
     /// CopyFromScreen does not include the cursor at all, which is exactly why this is drawn: a reference
     /// mark whose position is known independently of the picture is what makes the measurement a
     /// comparison rather than a guess.
     public static bool CursorInto(System.Drawing.Bitmap bitmap, int screenX, int screenY, int originX, int originY) {
-        IntPtr cursor = LoadCursor(IntPtr.Zero, new IntPtr(32512));
-        if (cursor == IntPtr.Zero) return false;
-        int hotX = 0;
-        int hotY = 0;
-        ICONINFO info;
-        if (GetIconInfo(cursor, out info)) {
-            hotX = info.xHotspot;
-            hotY = info.yHotspot;
-            if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
-            if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
-        }
+        int cx = screenX - originX;
+        int cy = screenY - originY;
+        // Fully outside the picture: nothing was drawn, and saying so is better than reporting a capture
+        // as marked when it is not.
+        if (cx < 0 || cy < 0 || cx >= bitmap.Width || cy >= bitmap.Height) return false;
+        const int radius = 8; // 17x17: odd, so one pixel is the centre and the centroid is the point itself
         var graphics = System.Drawing.Graphics.FromImage(bitmap);
         try {
-            IntPtr hdc = graphics.GetHdc();
-            try {
-                return DrawIcon(hdc, screenX - originX - hotX, screenY - originY - hotY, cursor);
-            } finally {
-                graphics.ReleaseHdc(hdc);
+            using (var fill = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 0, 255)))
+            using (var edge = new System.Drawing.Pen(System.Drawing.Color.Black, 1)) {
+                graphics.FillRectangle(fill, cx - radius, cy - radius, radius * 2 + 1, radius * 2 + 1);
+                graphics.DrawRectangle(edge, cx - radius, cy - radius, radius * 2, radius * 2);
             }
+            return true;
         } finally {
             graphics.Dispose();
         }
@@ -274,6 +296,15 @@ public static class Desktop {
 
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder info, int length, out int needed);
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetThreadDesktop(IntPtr threadId);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
@@ -289,6 +320,8 @@ public static class Desktop {
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool ShowWindow(IntPtr hWnd, int command);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int width, int height, uint flags);
     public delegate bool EnumProc(IntPtr hWnd, IntPtr param);
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string className, string windowName);
@@ -304,6 +337,12 @@ public static class Desktop {
 
     const uint INPUT_MOUSE = 0;
     const uint INPUT_KEYBOARD = 1;
+    const int SW_MINIMIZE = 6;
+    const uint DESKTOP_READOBJECTS = 0x0001;
+    const int UOI_NAME = 2;
+    const uint GA_ROOT = 2;
+    const int GWL_EXSTYLE = -20;
+    const int WS_EX_TOPMOST = 0x00000008;
     const uint KEYEVENTF_KEYUP = 0x0002;
     const uint KEYEVENTF_UNICODE = 0x0004;
     const uint KEYEVENTF_SCANCODE = 0x0008;
@@ -381,6 +420,32 @@ public static class Desktop {
             Send(new INPUT[] { Mouse(down, 0, 0, 0), Mouse(up, 0, 0, 0) });
         }
         return "clicked " + button + " x" + count;
+    }
+
+    /// Click with a gap between the press and the release, each in its own SendInput call.
+    ///
+    /// The one-batch form above is what Windows documents and what most applications accept. A
+    /// control that hit-tests on the release, or that drops a press and a release arriving inside a
+    /// single input batch, needs the two events separated in time -- and the gap is a parameter
+    /// rather than a constant, because "how long" is the target's property, not this helper's.
+    ///
+    /// Measured on NX (ugraf.exe): both forms land, 13.6% vs 37.0% of a 700x700 region, the
+    /// difference being WHEN the two frames happened to be taken rather than whether the click
+    /// arrived. So this exists to rule the gap OUT by measurement, not to assume it is needed.
+    public static string ClickGap(string button, int count, int gapMs) {
+        if (gapMs < 0) throw new ArgumentException("gapMs must not be negative");
+        uint down, up;
+        if (button == "right") { down = MOUSEEVENTF_RIGHTDOWN; up = MOUSEEVENTF_RIGHTUP; }
+        else if (button == "middle") { down = MOUSEEVENTF_MIDDLEDOWN; up = MOUSEEVENTF_MIDDLEUP; }
+        else { down = MOUSEEVENTF_LEFTDOWN; up = MOUSEEVENTF_LEFTUP; }
+
+        for (int i = 0; i < count; i++) {
+            if (i > 0) Thread.Sleep(80);
+            Send(new INPUT[] { Mouse(down, 0, 0, 0) });
+            Thread.Sleep(gapMs);
+            Send(new INPUT[] { Mouse(up, 0, 0, 0) });
+        }
+        return "clicked " + button + " x" + count + " with a " + gapMs + "ms gap between down and up";
     }
 
     public static string Scroll(int notches) {
@@ -498,6 +563,320 @@ public static class Desktop {
         IntPtr hwnd = GetForegroundWindow();
         uint pid; GetWindowThreadProcessId(hwnd, out pid);
         return WindowJson(hwnd, pid);
+    }
+
+    /// The foreground window's handle alone, for comparing before and after an injection.
+    public static IntPtr ForegroundHandle() { return GetForegroundWindow(); }
+
+    /// A compact, embeddable description of the window that currently has the foreground.
+    ///
+    /// Separate from Foreground() because that one returns a JSON *string*, and embedding a JSON
+    /// string inside a JSON object is how a report ends up double-encoded and unreadable.
+    public static string ForegroundBrief() {
+        IntPtr hwnd = GetForegroundWindow();
+        uint pid; GetWindowThreadProcessId(hwnd, out pid);
+        RECT rect;
+        bool haveRect = GetWindowRect(hwnd, out rect);
+        return "{\"handle\":" + hwnd.ToInt64() + ",\"pid\":" + pid +
+               ",\"class\":\"" + JsonEscape(ClassOf(hwnd)) + "\"" +
+               ",\"title\":\"" + JsonEscape(TitleOf(hwnd)) + "\"" +
+               ",\"rect\":\"" + (haveRect ? rect.Left + "," + rect.Top + "," + (rect.Right - rect.Left) + "x" + (rect.Bottom - rect.Top) : "") + "\"" +
+               ",\"topmost\":" + (((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) ? "true" : "false") +
+               ",\"classIsOverlay\":" + (IsOverlayClass(ClassOf(hwnd)) ? "true" : "false") + "}";
+    }
+
+    /// Window classes that are shell surfaces rather than applications.
+    ///
+    /// These are the classes a dashboard panel, flyout or panel uses. They are reported everywhere,
+    /// and the ones that are genuinely overlays may be minimized -- but being listed here is not
+    /// enough to be touched: see IsDesktopSurface.
+    public static bool IsOverlayClass(string className) {
+        if (string.IsNullOrEmpty(className)) return false;
+        string[] overlay = new string[] {
+            "WindowsDashboard", "Windows.UI.Core.CoreWindow", "Xaml_WindowedPopupClass",
+            "ForegroundStaging", "MultitaskingViewFrame", "TaskListThumbnailWnd",
+            "Windows.UI.Composition.DesktopWindowContentBridge", "XamlExplorerHostIslandWindow",
+            "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
+            "Windows.UI.Input.InputSite.WindowClass"
+        };
+        foreach (string name in overlay) {
+            if (string.Equals(className, name, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// Surfaces that ARE the desktop, the taskbar or the shell itself.
+    ///
+    /// This is the distinction that makes a cleaner safe. Progman and WorkerW hold the desktop icons
+    /// and the wallpaper: their rectangles cover every point on the screen, so a rule that dismissed
+    /// "shell classes covering the point" would minimize the user's desktop, and would report it as a
+    /// successful clear. Being on top of a point is not the same as being in the way of it, and the
+    /// desktop is never in the way of anything.
+    public static bool IsDesktopSurface(string className) {
+        if (string.IsNullOrEmpty(className)) return false;
+        string[] desktop = new string[] {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Button",
+            "SHELLDLL_DefView", "SysListView32", "Windows.UI.Composition.DesktopWindowContentBridge"
+        };
+        foreach (string name in desktop) {
+            if (string.Equals(className, name, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// May this window be minimized to clear a path?
+    ///
+    /// Two conditions, and both are needed. It has to be a shell overlay CLASS -- the classes a
+    /// dashboard, flyout or search panel uses -- and it has to be genuinely TOPMOST, because that is
+    /// what decides a hit test against the target's own non-topmost windows. Requiring only the class
+    /// was wrong in a way the first test run showed: a full-screen IME host
+    /// (Windows.UI.Core.CoreWindow, covering the whole screen) is in that class list but is not
+    /// topmost and is not in anybody's way, so dismissing it would have been an unforced error.
+    public static bool IsTouchableOverlay(IntPtr h) {
+        if (h == IntPtr.Zero) return false;
+        if (h == GetShellWindow()) return false;
+        if (h == GetDesktopWindow()) return false;
+        string cls = ClassOf(h);
+        if (IsDesktopSurface(cls)) return false;
+        if (!IsOverlayClass(cls)) return false;
+        return (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    }
+
+    /// The window's title, or an empty string for a window that has none.
+    public static string TitleOf(IntPtr hWnd) {
+        int length = GetWindowTextLength(hWnd);
+        var sb = new System.Text.StringBuilder(length + 2);
+        GetWindowText(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    /// Escape a string for embedding inside a JSON string literal.
+    public static string JsonEscape(string text) {
+        if (text == null) return "";
+        var sb = new System.Text.StringBuilder(text.Length + 8);
+        foreach (char c in text) {
+            switch (c) {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// Is this session's *input* desktop the ordinary interactive one?
+    ///
+    /// OpenInputDesktop names the desktop that receives real input right now. "Default" is the
+    /// desktop a signed-in user works on; "Winlogon" is the lock screen, where synthetic input is
+    /// discarded and a capture shows the lock screen rather than the application. That single fact
+    /// explains "the click did nothing AND the pixels never changed" without any application being
+    /// at fault, which is why it is asked before a click is interpreted as an application fault.
+    public static string InputDesktopName() {
+        IntPtr h = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (h == IntPtr.Zero) return "unavailable (OpenInputDesktop error " + Marshal.GetLastWin32Error() + ")";
+        try { return DesktopName(h); } finally { CloseDesktop(h); }
+    }
+
+    /// The name of a desktop handle, read through GetUserObjectInformation(UOI_NAME).
+    public static string DesktopName(IntPtr h) {
+        int needed;
+        var sb = new System.Text.StringBuilder(256);
+        if (GetUserObjectInformation(h, UOI_NAME, sb, sb.Capacity * 2, out needed)) return sb.ToString();
+        return "unknown (GetUserObjectInformation error " + Marshal.GetLastWin32Error() + ")";
+    }
+
+    /// This thread's own desktop. Different from the input desktop means the helper runs on a
+    /// desktop nobody is looking at, so its captures and its input describe a different world.
+    public static string ThreadDesktopName() {
+        IntPtr h = GetThreadDesktop(GetCurrentThreadId());
+        if (h == IntPtr.Zero) return "unknown";
+        return DesktopName(h);
+    }
+
+    /// The whole precondition as one JSON object, for a caller that wants to check before acting.
+    ///
+    /// "interactive" is the answer that matters: false means screenshots and injected input both
+    /// describe a desktop the user is not on, and every later reading -- including a pixel diff of
+    /// exactly 0 -- is about that dead desktop rather than about the application.
+    public static string DesktopState() {
+        string input = InputDesktopName();
+        string thread = ThreadDesktopName();
+        IntPtr shell = GetShellWindow();
+        IntPtr fg = GetForegroundWindow();
+        bool interactive = input == "Default" && thread == "Default" && shell != IntPtr.Zero && fg != IntPtr.Zero;
+        string reason;
+        if (interactive) reason = "";
+        else if (input == "Winlogon") reason = "locked/signed-out session: the input desktop is Winlogon, so injected input is discarded and any capture is of the lock screen, not of the application";
+        else if (input.StartsWith("unavailable")) reason = "could not open the input desktop: " + input;
+        else reason = "input desktop is " + input + " and this thread is on " + thread + ": this process is not on the desktop the user is looking at";
+        return "{\"inputDesktop\":\"" + JsonEscape(input) + "\"" +
+               ",\"threadDesktop\":\"" + JsonEscape(thread) + "\"" +
+               ",\"interactive\":" + (interactive ? "true" : "false") +
+               ",\"shellWindow\":" + shell.ToInt64() +
+               ",\"foreground\":" + ForegroundBrief() +
+               ",\"reason\":\"" + JsonEscape(reason) + "\"}";
+    }
+
+    /// Which top-level window owns a screen point, with its ancestor chain. The chain is what turns
+    /// "this click did nothing" into a diagnosis: the point may belong to the target after all, or
+    /// to an overlay covering it, or to a browser control embedded in the target.
+    public static string PointTree(int x, int y) {
+        POINT p; p.X = x; p.Y = y;
+        IntPtr hit = WindowFromPoint(p);
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{\"x\":").Append(x).Append(",\"y\":").Append(y);
+        sb.Append(",\"hit\":").Append(hit == IntPtr.Zero ? "null" : WindowNodeJson(hit));
+        IntPtr top = hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, GA_ROOT);
+        sb.Append(",\"root\":").Append(top.ToInt64());
+        sb.Append(",\"chain\":[");
+        IntPtr cur = hit;
+        int guard = 0;
+        while (cur != IntPtr.Zero && guard < 64) {
+            if (guard > 0) sb.Append(',');
+            sb.Append(WindowNodeJson(cur));
+            cur = GetParent(cur);
+            guard++;
+        }
+        sb.Append("]}");
+        return sb.ToString();
+    }
+
+    /// One window as a JSON object: handle, class, title, pid, rect, visibility and topmost flag.
+    static string WindowNodeJson(IntPtr h) {
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        RECT r; GetWindowRect(h, out r);
+        string cls = ClassOf(h);
+        return "{\"handle\":" + h.ToInt64() + ",\"pid\":" + pid +
+               ",\"class\":\"" + JsonEscape(cls) + "\"" +
+               ",\"title\":\"" + JsonEscape(TitleOf(h)) + "\"" +
+               ",\"rect\":\"" + r.Left + "," + r.Top + "," + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + "\"" +
+               ",\"visible\":" + (IsWindowVisible(h) ? "true" : "false") +
+               ",\"topmost\":" + (((GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) ? "true" : "false") +
+               ",\"classIsOverlay\":" + (IsOverlayClass(cls) ? "true" : "false") + "}";
+    }
+
+    /// Every visible top-level window whose rectangle covers a point, with the ones that are
+    /// privileged to be there named as such.
+    ///
+    /// WindowFromPoint names ONE window, which is what a guard needs and not what a diagnosis needs:
+    /// when a click vanishes, the question is what else was over that point and whether it was in a
+    /// position to take the click. Topmost ordinariness is the part worth reporting -- a window with
+    /// WS_EX_TOPMOST wins the hit test against every non-topmost window of the target process.
+    public static string Occluders(int x, int y) {
+        POINT p; p.X = x; p.Y = y;
+        IntPtr hit = WindowFromPoint(p);
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{\"x\":").Append(x).Append(",\"y\":").Append(y);
+        sb.Append(",\"hit\":").Append(hit == IntPtr.Zero ? "null" : WindowNodeJson(hit));
+        sb.Append(",\"covering\":[");
+        int count = 0;
+        EnumWindows(delegate(IntPtr h, IntPtr param) {
+            if (!IsWindowVisible(h)) return true;
+            RECT r;
+            if (!GetWindowRect(h, out r)) return true;
+            if (x < r.Left || y < r.Top || x >= r.Right || y >= r.Bottom) return true;
+            if (count > 0) sb.Append(',');
+            sb.Append(WindowNodeJson(h));
+            count++;
+            return true;
+        }, IntPtr.Zero);
+        sb.Append("],\"coveringCount\":").Append(count).Append('}');
+        return sb.ToString();
+    }
+
+    /// Dismiss a shell overlay that is covering a point, and report what was done.
+    ///
+    /// Only the shell's own dashboard surfaces are touched, and only by minimizing them: they are
+    /// recomputed by the shell rather than owned by a user's document, so hiding one costs nothing
+    /// and cannot lose work. Anything else that is covering the point is REPORTED, never acted on --
+    /// minimizing a stranger's window because a click missed would be the plugin deciding whose work
+    /// matters, and an over-broad cleaner is worse than an honest refusal.
+    public static string ClearPath(int x, int y, bool act) {
+        POINT p; p.X = x; p.Y = y;
+        IntPtr hit = WindowFromPoint(p);
+        IntPtr owner = hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, GA_ROOT);
+        if (owner == IntPtr.Zero) owner = hit;
+
+        var handled = new System.Text.StringBuilder();
+        var reported = new System.Text.StringBuilder();
+        int dismissed = 0;
+        int left = 0;
+        EnumWindows(delegate(IntPtr h, IntPtr param) {
+            if (!IsWindowVisible(h)) return true;
+            RECT r;
+            if (!GetWindowRect(h, out r)) return true;
+            if (x < r.Left || y < r.Top || x >= r.Right || y >= r.Bottom) return true;
+            string cls = ClassOf(h);
+            bool topmost = (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            if (IsTouchableOverlay(h)) {
+                if (act) ShowWindow(h, SW_MINIMIZE);
+                if (dismissed > 0) handled.Append(',');
+                handled.Append(WindowNodeJson(h));
+                dismissed++;
+            } else if (IsDesktopSurface(cls) || h == GetShellWindow()) {
+                // The desktop and the taskbar cover every point there is. Naming them as covering
+                // windows would make the report useless and would invite acting on them.
+            } else if (topmost) {
+                if (left > 0) reported.Append(',');
+                reported.Append(WindowNodeJson(h));
+                left++;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        string reason = "";
+        if (dismissed == 0 && left == 0) reason = "nothing was covering the point";
+        else if (left > 0) reason = "a window that is not a shell overlay is covering the point (or was, before the point was re-checked): it is reported rather than touched, because minimizing someone else's window is a decision this helper will not make on its own";
+        else reason = "shell overlay(s) covering the point were minimized";
+
+        POINT q; q.X = x; q.Y = y;
+        IntPtr after = WindowFromPoint(q);
+        IntPtr afterOwner = after == IntPtr.Zero ? IntPtr.Zero : GetAncestor(after, GA_ROOT);
+        if (afterOwner == IntPtr.Zero) afterOwner = after;
+
+        return "{\"x\":" + x + ",\"y\":" + y +
+               ",\"acted\":" + (act ? "true" : "false") +
+               ",\"dismissedCount\":" + dismissed +
+               ",\"dismissed\":[" + handled.ToString() + "]" +
+               ",\"reportedNotTouchedCount\":" + left +
+               ",\"reportedNotTouched\":[" + reported.ToString() + "]" +
+               ",\"beforeOwner\":" + (owner == IntPtr.Zero ? "null" : WindowNodeJson(owner)) +
+               ",\"afterOwner\":" + (afterOwner == IntPtr.Zero ? "null" : WindowNodeJson(afterOwner)) +
+               ",\"cleared\":" + ((dismissed > 0 && afterOwner != owner) ? "true" : "false") +
+               ",\"reason\":\"" + JsonEscape(reason) + "\"}";
+    }
+
+    /// The click-to-foreground precondition, as one JSON object.
+    ///
+    /// Input goes to whatever has the foreground, so "is the foreground the window this click is
+    /// meant for" is the fact that decides whether an injected click can land at all. A refusal here
+    /// is the mechanism working: an injected click sent while an overlay is in front damages the
+    /// overlay and reports success, which is the silent failure this exists to prevent.
+    public static string ClickGuard(int x, int y, IntPtr expected, bool requireForeground) {
+        IntPtr fg = GetForegroundWindow();
+        POINT p; p.X = x; p.Y = y;
+        IntPtr hit = WindowFromPoint(p);
+        IntPtr owner = hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, GA_ROOT);
+        if (owner == IntPtr.Zero) owner = hit;
+        bool fgOk = !requireForeground || expected == IntPtr.Zero || fg == expected;
+        bool ownerOk = expected == IntPtr.Zero || owner == expected;
+        string reason;
+        if (!fgOk) reason = "foreground is " + fg.ToInt64() + " (" + JsonEscape(TitleOf(fg)) + "), not the expected " + expected.ToInt64() + " (" + JsonEscape(TitleOf(expected)) + "): real input goes to the foreground window, so this click would hit that one";
+        else if (!ownerOk) reason = "the point " + x + "," + y + " belongs to window " + owner.ToInt64() + " (" + JsonEscape(TitleOf(owner)) + "), not the expected " + expected.ToInt64() + ": something is covering the target";
+        else reason = "";
+        return "{\"ok\":" + ((fgOk && ownerOk) ? "true" : "false") +
+               ",\"allow\":" + ((fgOk && ownerOk) ? "true" : "false") +
+               ",\"reason\":\"" + JsonEscape(reason) + "\"" +
+               ",\"foreground\":" + ForegroundBrief() +
+               ",\"hit\":" + (hit == IntPtr.Zero ? "null" : WindowNodeJson(hit)) +
+               ",\"owner\":" + (owner == IntPtr.Zero ? "null" : WindowNodeJson(owner)) +
+               ",\"expected\":" + (expected == IntPtr.Zero ? "null" : WindowNodeJson(expected)) + "}";
     }
 
     public static string WindowJson(IntPtr hwnd, uint pid) {
@@ -697,6 +1076,20 @@ public static class Desktop {
 
     public static bool IsForeground(IntPtr hwnd) { return GetForegroundWindow() == hwnd; }
 
+    /// The DPI translation this process actually applied, as one embeddable reading.
+    ///
+    /// A caller that is handed a coordinate also needs to know which space it is in, and the answer
+    /// belongs beside the coordinate rather than being re-derived differently at each call site.
+    public static string DpiJson() {
+        int dpi = 96;
+        try { dpi = (int)GetDpiForSystem(); } catch { }
+        if (dpi <= 0) dpi = 96;
+        return "{\"awareness\":\"" + JsonEscape(AwarenessName()) + "\"" +
+               ",\"awarenessCode\":" + Awareness() +
+               ",\"systemDpi\":" + dpi +
+               ",\"scalePercent\":" + (int)Math.Round(dpi * 100.0 / 96.0) + "}";
+    }
+
     /// This thread's DPI awareness, as a word rather than a number.
     ///
     /// The number is what the OS returns and the word is what a caller can act on; both are reported,
@@ -783,6 +1176,95 @@ public static class Desktop {
 Add-Type -TypeDefinition $signature -ReferencedAssemblies System.Drawing, System.Windows.Forms -ErrorAction Stop
 
 function Write-Result($obj) { Write-Output ($obj | ConvertTo-Json -Compress -Depth 5) }
+
+# Capture a screen rectangle into a bitmap. CopyFromScreen, because the question a self-check asks
+# is "what does the desktop look like", not "what would this window draw if asked".
+function Get-RegionBitmap([int]$x, [int]$y, [int]$w, [int]$h) {
+  $bitmap = New-Object System.Drawing.Bitmap($w, $h)
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  $graphics.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+  $graphics.Dispose()
+  return $bitmap
+}
+
+# Center a capture rectangle on a point, clamped to the screen.
+#
+# A self-check should measure the place it acted on, and the caller should not have to work out the
+# rectangle for itself: given a point and a box size, this puts the point in the middle of the box
+# and keeps the whole box on the display.
+function Get-PointRegion([int]$pointX, [int]$pointY, [int]$width, [int]$height) {
+  if ($width -le 0) { $width = 120 }
+  if ($height -le 0) { $height = 120 }
+  $screenW = [Desktop]::GetSystemMetrics(0)
+  $screenH = [Desktop]::GetSystemMetrics(1)
+  if ($screenW -le 0) { $screenW = 1920 }
+  if ($screenH -le 0) { $screenH = 1080 }
+  if ($width -gt $screenW) { $width = $screenW }
+  if ($height -gt $screenH) { $height = $screenH }
+  $x = $pointX - [int][Math]::Floor($width / 2)
+  $y = $pointY - [int][Math]::Floor($height / 2)
+  if ($x -lt 0) { $x = 0 }
+  if ($y -lt 0) { $y = 0 }
+  if ($x + $width -gt $screenW) { $x = $screenW - $width }
+  if ($y + $height -gt $screenH) { $y = $screenH - $height }
+  return @{ x = $x; y = $y; width = $width; height = $height; screen = "${screenW}x${screenH}" }
+}
+
+# A content hash of a bitmap, taken straight off the pixel buffer rather than from the PNG encoder:
+# two captures that differ must hash differently, and the encoder's own framing must not get a vote.
+function Get-PixelHash($bitmap) {
+  $rect = New-Object System.Drawing.Rectangle(0, 0, $bitmap.Width, $bitmap.Height)
+  $data = $bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  try {
+    $length = [Math]::Abs($data.Stride) * $bitmap.Height
+    $buffer = New-Object byte[] $length
+    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $buffer, 0, $length)
+  } finally {
+    $bitmap.UnlockBits($data)
+  }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  return (($sha.ComputeHash($buffer) | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+# Changed pixels between two same-sized bitmaps, using the same 24-level threshold the rest of the
+# plugin's pixel comparisons use, so a "no visible change" verdict here means what it means elsewhere.
+function Get-PixelDifference($before, $after) {
+  if ($before.Width -ne $after.Width -or $before.Height -ne $after.Height) {
+    throw "cannot compare ${($before.Width)}x${($before.Height)} with ${($after.Width)}x${($after.Height)}"
+  }
+  $w = $before.Width; $h = $before.Height
+  $rect = New-Object System.Drawing.Rectangle(0, 0, $w, $h)
+  $db = $before.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $da = $after.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  try {
+    $strideB = $db.Stride; $strideA = $da.Stride
+    $rowBytes = $w * 4
+    $bufB = New-Object byte[] ($strideB * $h)
+    $bufA = New-Object byte[] ($strideA * $h)
+    [System.Runtime.InteropServices.Marshal]::Copy($db.Scan0, $bufB, 0, $bufB.Length)
+    [System.Runtime.InteropServices.Marshal]::Copy($da.Scan0, $bufA, 0, $bufA.Length)
+  } finally {
+    $before.UnlockBits($db)
+    $after.UnlockBits($da)
+  }
+  $changed = 0
+  for ($row = 0; $row -lt $h; $row++) {
+    $baseB = $row * $strideB
+    $baseA = $row * $strideA
+    for ($col = 0; $col -lt $rowBytes; $col += 4) {
+      $delta = [Math]::Abs([int]$bufB[$baseB + $col] - [int]$bufA[$baseA + $col]) +
+               [Math]::Abs([int]$bufB[$baseB + $col + 1] - [int]$bufA[$baseA + $col + 1]) +
+               [Math]::Abs([int]$bufB[$baseB + $col + 2] - [int]$bufA[$baseA + $col + 2])
+      if ($delta -gt 24) { $changed++ }
+    }
+  }
+  $total = $w * $h
+  return @{
+    total = $total
+    changed = $changed
+    percent = [Math]::Round(100.0 * $changed / $total, 4)
+  }
+}
 
 switch ($Action) {
   'screen' {
@@ -887,13 +1369,15 @@ switch ($Action) {
 
   'screenshot' {
     if (-not $Path) { throw 'screenshot needs -Path' }
+    $windowHandle = [IntPtr]::Zero
     if ($Region) {
       $parts = $Region.Split(',')
       $x = [int]$parts[0]; $y = [int]$parts[1]; $w = [int]$parts[2]; $h = [int]$parts[3]
     } elseif ($X -ne [int]::MinValue) {
       # A window handle was passed: capture exactly that window's frame, so the shot holds the
       # application and nothing of whatever happens to be stacked around it.
-      $rect = [Desktop]::RectOf([IntPtr][long]$X)
+      $windowHandle = [IntPtr][long]$X
+      $rect = [Desktop]::RectOf($windowHandle)
       if ($rect -eq '') { throw "could not read the bounds of window $X" }
       $parts = $rect.Split(',')
       $x = [int]$parts[0]; $y = [int]$parts[1]; $w = [int]$parts[2]; $h = [int]$parts[3]
@@ -905,7 +1389,25 @@ switch ($Action) {
     if ($w -le 0 -or $h -le 0) { throw "window has no area: ${w}x${h}" }
     $bmp = New-Object System.Drawing.Bitmap($w, $h)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    # A handle names a *window*; the rectangle was only ever a way to find it. So ask the window to
+    # render itself rather than copying the desktop at that rectangle -- the two agree only while the
+    # window is fully on screen and nothing covers it, and the failure when they do not is silent
+    # (the shot is a plausible picture of something else). Falls back to the copy, and reports which
+    # one happened, because comparing pixels across shots needs to know which it got.
+    $method = 'copyfromscreen'
+    if ($windowHandle -ne [IntPtr]::Zero) {
+      $hdc = $g.GetHdc()
+      try {
+        if ([Desktop]::PrintWindow($windowHandle, $hdc, 2)) { $method = 'printwindow' }
+      } catch {
+        $method = 'copyfromscreen'
+      } finally {
+        $g.ReleaseHdc($hdc)
+      }
+    }
+    if ($method -ne 'printwindow') {
+      $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    }
     $g.Dispose()
 
     # An optional reference mark at the pointer's own position. CopyFromScreen never draws the cursor,
@@ -932,6 +1434,7 @@ switch ($Action) {
       width = $w
       height = $h
       bytes = (Get-Item $Path).Length
+      method = $method
       drawCursor = [bool]$DrawCursor
       cursorDrawn = $cursorDrawn
       cursorHotspot = $cursorHotspot
@@ -950,8 +1453,13 @@ switch ($Action) {
     }
     $p = New-Object Desktop+POINT
     [void][Desktop]::GetCursorPos([ref]$p)
-    $detail = [Desktop]::Click($Button, $Count)
-    Write-Result @{ ok = $true; detail = $detail; at = "$($p.X),$($p.Y)" }
+    # A gap between the press and the release is the default, because a control that hit-tests on the
+    # release needs the two separated in time and a batch-sent pair is the thing that goes missing.
+    # -1 is the explicit request for the old one-batch behaviour, which is tested on the target that
+    # ignores synthetic input rather than assumed to work.
+    $gap = if ($GapMs -lt 0) { 60 } else { $GapMs }
+    $detail = if ($GapMs -eq -1) { [Desktop]::Click($Button, $Count) } else { [Desktop]::ClickGap($Button, $Count, $gap) }
+    Write-Result @{ ok = $true; detail = $detail; at = "$($p.X),$($p.Y)"; gapMs = $gap; batched = ($GapMs -eq -1) }
   }
 
   'scroll' {
@@ -970,6 +1478,244 @@ switch ($Action) {
 
   'foreground' {
     Write-Output ([Desktop]::Foreground())
+  }
+
+  # Is the desktop this process is looking at the one the user is on?
+  #
+  # Read-only and cheap, and it answers the question that must be answered BEFORE "the click did
+  # nothing" is read as an application fault: on the Winlogon desktop, or from a session with no
+  # console, both the capture and the injection describe a world nobody is looking at, and every
+  # later reading -- including a pixel diff of exactly 0 -- is a reading of that world.
+  'desktop' {
+    Write-Output ([Desktop]::DesktopState())
+  }
+
+  # Which window owns a point, and its ancestor chain. Read-only.
+  'pointtree' {
+    if ($X -eq [int]::MinValue -or $Y -eq [int]::MinValue) { throw 'pointtree needs -X and -Y' }
+    $tree = [Desktop]::PointTree($X, $Y)
+    if (-not $Wide) { Write-Output $tree; break }
+    $occ = [Desktop]::Occluders($X, $Y) | ConvertFrom-Json
+    $merged = [ordered]@{}
+    foreach ($property in ($tree | ConvertFrom-Json).PSObject.Properties) { $merged[$property.Name] = $property.Value }
+    $merged['covering'] = $occ.covering
+    $merged['coveringCount'] = $occ.coveringCount
+    Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject $merged)
+  }
+
+  # Is the frame buffer moving at all? The check that has to pass before a pixel diff of 0 is read as
+  # anything about an application.
+  #
+  # The default probe is a whole-screen band just above the taskbar, where a clock lives. A clock
+  # repaints once a second, so a band that is identical across `-Amount` seconds of waiting cannot be
+  # a live desktop. The pointer is moved into the band first because two of the layers that can be
+  # frozen -- the composited frame and the on-screen cursor -- are then both inside the measured
+  # rectangle, and a real change proves both.
+  'liveness' {
+    if ($Amount -le 0) { $Amount = 0 }
+    if ($Region) {
+      $parts = $Region.Split(',')
+      $lx = [int]$parts[0]; $ly = [int]$parts[1]; $lw = [int]$parts[2]; $lh = [int]$parts[3]
+      $movingProbe = 'none (an explicit region was given)'
+    } else {
+      # The default probe is a box in the middle of the screen, and it is made to change BY THIS
+      # ACTION: a reference cursor mark is drawn at a known place, the pointer is moved between the
+      # two captures, and the mark therefore lands in a different spot in each frame. The pointer has
+      # to travel far enough to clear the mark, which is 32 pixels wide.
+      #
+      # This replaces an earlier probe that watched the taskbar clock. That probe could not work: this
+      # taskbar shows hours and minutes with no seconds, so the clock is byte-identical for up to a
+      # minute, and a live desktop was reported frozen. Anything that depends on the desktop changing
+      # ON ITS OWN has that failure mode. A mark this action moves does not.
+      $screenW = [Desktop]::GetSystemMetrics(0)
+      $screenH = [Desktop]::GetSystemMetrics(1)
+      $lw = 220; $lh = 220
+      $lx = [int]($screenW / 2) - 110
+      $ly = [int]($screenH / 2) - 110
+      if ($lx -lt 0) { $lx = 0 }
+      if ($ly -lt 0) { $ly = 0 }
+      $movingProbe = 'reference cursor mark drawn in the box, pointer moved across it between the two captures'
+    }
+
+    $cursorStart = New-Object Desktop+POINT
+    [void][Desktop]::GetCursorPos([ref]$cursorStart)
+    $cursorDrawn = $false
+
+    if ($Region) {
+      # An explicit region is the caller's business: this becomes the waiting probe, and it can only
+      # say what the caller's own rectangle did.
+      $first = Get-RegionBitmap $lx $ly $lw $lh
+    } else {
+      [void][Desktop]::MoveTo(($lx + $lw - 12), ($ly + $lh - 12), 0.05)
+      $first = Get-RegionBitmap $lx $ly $lw $lh
+      $cursorDrawn = [Desktop]::CursorInto($first, ($lx + $lw - 12), ($ly + $lh - 12), $lx, $ly)
+      $movingProbe = if ($cursorDrawn) { "reference cursor mark drawn at the bottom-right of the probe box, then the pointer moved to the top-left" } else { "the reference mark could not be drawn; the box was only watched" }
+    }
+    $hashFirst = Get-PixelHash $first
+    $firstPath = if ($Path) { "$Path.live1.png" } else { $null }
+    if ($firstPath) { $first.Save($firstPath, [System.Drawing.Imaging.ImageFormat]::Png) }
+
+    if ($Amount -gt 0) { Start-Sleep -Seconds $Amount }
+
+    if ($Region) {
+      $second = Get-RegionBitmap $lx $ly $lw $lh
+      $movingProbe = 'none (an explicit region was given): this box was watched across the wait, and a static rectangle cannot be told from a frozen desktop'
+    } else {
+      [void][Desktop]::MoveTo(($lx + 12), ($ly + 12), 0.05)
+      $second = Get-RegionBitmap $lx $ly $lw $lh
+      if ($cursorDrawn) { [void][Desktop]::CursorInto($second, ($lx + 12), ($ly + 12), $lx, $ly) }
+      # Leave the pointer where it was found: this is a self-check, not an action on the desktop.
+      [void][Desktop]::MoveTo($cursorStart.X, $cursorStart.Y, 0.05)
+    }
+    $hashSecond = Get-PixelHash $second
+    $secondPath = if ($Path) { "$Path.live2.png" } else { $null }
+    if ($secondPath) { $second.Save($secondPath, [System.Drawing.Imaging.ImageFormat]::Png) }
+    $diff = Get-PixelDifference $first $second
+    $first.Dispose(); $second.Dispose()
+
+    $state = [Desktop]::DesktopState() | ConvertFrom-Json
+    $live = ($hashFirst -ne $hashSecond)
+    $reason = ''
+    if (-not $live -and -not $state.interactive) { $reason = $state.reason }
+    elseif (-not $live -and -not $Region) { $reason = "the two frames of the probe box are identical, and the pointer was moved from one corner of that box to the other between them. A display that is being updated cannot produce the same pixels twice under that, so the frame buffer is not updating or the capture path is returning a stale image." }
+    elseif (-not $live) { $reason = "this rectangle did not change at all. That only means the desktop is frozen if something in it was supposed to change; point it at a clock with seconds or a playing video to decide." }
+
+    Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject ([ordered]@{
+      ok = $true
+      action = 'liveness'
+      live = $live
+      reason = $reason
+      waitedSeconds = $Amount
+      region = "$lx,$ly,$lw,$lh"
+      movingProbe = $movingProbe
+      cursorMarkDrawn = $cursorDrawn
+      interactive = $state.interactive
+      pixelHashFirst = $hashFirst
+      pixelHashSecond = $hashSecond
+      hashChanged = $live
+      total = $diff.total
+      changedPixels = $diff.changed
+      percentChanged = $diff.percent
+      frame1 = $firstPath
+      frame2 = $secondPath
+      desktop = $state
+      note = 'live=false 时不要用像素差解释任何应用行为：先怀疑桌面本身（锁屏 / 非交互会话 / 帧缓冲停滞）。默认探针自带一个会动的光标标记，所以默认探针上的 live=false 是很硬的结论。'
+    }))
+  }
+
+  # What is standing between a click and its target, and what can be done about it.
+  #
+  # Reports every visible window whose rectangle covers the point, with the privileged ones named.
+  # Shell overlays may be minimized on request; anything else is reported and never touched, because
+  # hiding a stranger's window is a decision this helper will not make on the caller's behalf.
+  'clear-path' {
+    if ($X -eq [int]::MinValue -or $Y -eq [int]::MinValue) { throw 'clear-path needs -X and -Y' }
+    $report = [Desktop]::ClearPath($X, $Y, [bool]$Act) | ConvertFrom-Json
+    $merged = [ordered]@{ ok = $true; action = 'clear-path'; requested = "$X,$Y" }
+    foreach ($property in $report.PSObject.Properties) { $merged[$property.Name] = $property.Value }
+    $merged['note'] = if ($Act) { 'dismissed 里的窗口是被最小化的 shell 覆盖层；reportedNotTouched 里的窗口被如实报出但没有动。' } else { '本次只报不处置：加 -Act 才会最小化 shell 覆盖层。' }
+    Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject $merged)
+  }
+
+  # The precondition for sending a click, as data rather than as a refusal inside some other action.
+  # -X/-Y are the point, -Text is the expected window handle (optional), -Amount 1 requires the
+  # foreground to be that window.
+  'clickguard' {
+    if ($X -eq [int]::MinValue -or $Y -eq [int]::MinValue) { throw 'clickguard needs -X and -Y' }
+    $expected = [IntPtr]::Zero
+    if ($Text -ne $null -and $Text -ne '') { $expected = [IntPtr][long]$Text }
+    Write-Output ([Desktop]::ClickGuard($X, $Y, $expected, ($Amount -eq 1)))
+  }
+
+  # Self-verifying input: is the desktop alive, and did this click produce a visible change?
+  #
+  # The two answers are separate on purpose. A click can be delivered perfectly to a control that
+  # shows nothing (an embedded browser, a canvas, an overlay), and that is not an input fault;
+  # conversely a dead desktop makes a perfectly delivered click look like nothing happened. So the
+  # frame buffer is proved live and the click is proved delivered, and neither stands in for the other.
+  'verify-input' {
+    if ($X -eq [int]::MinValue -or $Y -eq [int]::MinValue) { throw 'verify-input needs -X and -Y' }
+    if (-not $Path) { throw 'verify-input needs -Path (where to write the before/after captures)' }
+
+    if ($Region) {
+      $parts = $Region.Split(',')
+      $regionX = [int]$parts[0]; $regionY = [int]$parts[1]; $w = [int]$parts[2]; $h = [int]$parts[3]
+    } else {
+      $regionX = [Desktop]::GetSystemMetrics(76); $regionY = [Desktop]::GetSystemMetrics(77)
+      $w = [Desktop]::GetSystemMetrics(78); $h = [Desktop]::GetSystemMetrics(79)
+    }
+    if ($w -le 0 -or $h -le 0) { throw "region has no area: ${w}x${h}" }
+
+    # The foreground is read before anything is injected, because that is the fact that decides
+    # where the input goes; reading it afterwards only says where the input ended up.
+    $frontBefore = [Desktop]::ForegroundBrief()
+    $handleBefore = [Desktop]::ForegroundHandle()
+    $state = [Desktop]::DesktopState() | ConvertFrom-Json
+
+    $shotBefore = "$Path.before.png"
+    $bmpBefore = Get-RegionBitmap $regionX $regionY $w $h
+    $bmpBefore.Save($shotBefore, [System.Drawing.Imaging.ImageFormat]::Png)
+    $hashBefore = Get-PixelHash $bmpBefore
+
+    $gap = if ($GapMs -ge 0) { $GapMs } else { 60 }
+    # The click point and the watched region are two different things, and conflating them is exactly
+    # how a self-check measures the wrong place: X/Y is where the click goes, Region is what is watched.
+    [void][Desktop]::MoveTo($X, $Y, 0.05)
+    $cursorPoint = New-Object Desktop+POINT
+    [void][Desktop]::GetCursorPos([ref]$cursorPoint)
+    $owner = [Desktop]::AtPoint($X, $Y) | ConvertFrom-Json
+    $detail = [Desktop]::ClickGap($Button, 1, $gap)
+    Start-Sleep -Milliseconds 250
+
+    $shotAfter = "$Path.after.png"
+    $bmpAfter = Get-RegionBitmap $regionX $regionY $w $h
+    $bmpAfter.Save($shotAfter, [System.Drawing.Imaging.ImageFormat]::Png)
+    $hashAfter = Get-PixelHash $bmpAfter
+
+    $diff = Get-PixelDifference $bmpBefore $bmpAfter
+    $bmpBefore.Dispose(); $bmpAfter.Dispose()
+
+    $frontAfter = [Desktop]::ForegroundBrief()
+    $handleAfter = [Desktop]::ForegroundHandle()
+
+    # The verdict names the first thing that makes the reading unusable, rather than handing the
+    # caller a number to interpret: "0% changed" means three different things.
+    $verdict = 'delivered-with-visible-change'
+    $reason = ''
+    if (-not $state.interactive) {
+      $verdict = 'desktop-not-interactive'
+      $reason = $state.reason
+    } elseif ($diff.percent -le 0) {
+      $verdict = 'delivered-with-no-visible-change'
+      $reason = 'input was sent and the pointer is on the target, but not one pixel of the watched region changed. That is not the same as lost input: the target may be a control that does not repaint (an embedded browser, a canvas, an overlay) or the point may simply have no visible feedback. To tell them apart, click a control in the same window that is known to change, such as a ribbon tab.'
+    } elseif ($handleAfter -ne $handleBefore) {
+      $verdict = 'delivered-with-visible-change-foreground-moved'
+      $reason = 'pixels changed, but the foreground window changed during the click, so the change may have come from the window that arrived rather than from the target.'
+    }
+
+    Write-Output (ConvertTo-Json -Compress -Depth 8 -InputObject ([ordered]@{
+      ok = $true
+      action = 'verify-input'
+      verdict = $verdict
+      reason = $reason
+      desktop = $state
+      dpi = [Desktop]::DpiJson() | ConvertFrom-Json
+      target = @{ x = $X; y = $Y; button = $Button; gapMs = $gap }
+      cursor = "$($cursorPoint.X),$($cursorPoint.Y)"
+      owner = $owner
+      foregroundBefore = $frontBefore | ConvertFrom-Json
+      foregroundAfter = $frontAfter | ConvertFrom-Json
+      foregroundStable = ($handleBefore -eq $handleAfter)
+      region = "$regionX,$regionY,$w,$h"
+      frame = @{
+        before = $shotBefore; after = $shotAfter
+        pixelHashBefore = $hashBefore; pixelHashAfter = $hashAfter
+        hashChanged = ($hashBefore -ne $hashAfter)
+        total = $diff.total; changedPixels = $diff.changed; percentChanged = $diff.percent
+      }
+      inject = $detail
+      note = 'verdict describes this one reading only: desktop-not-interactive means captures and input are on another desktop; delivered-with-no-visible-change means delivery worked but the point showed nothing. Neither one means the input channel is broken.'
+    }))
   }
 
   'atpoint' {

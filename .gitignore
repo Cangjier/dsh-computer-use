@@ -21,3 +21,10 @@ components/winform-harness/out/
 
 # Local agent scratch, never part of the plugin.
 .agents/
+
+# Staging copies of the desktop helper. The helper is edited as a candidate file and swapped in with
+# a single move so the live path is never a partial file; neither artefact belongs in the repository.
+# Ignored as well as deleted, because the next person to use that workflow should not have to
+# remember this.
+src/bin/desktop.ps1.next
+src/bin/desktop.staging.ps1
