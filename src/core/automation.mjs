@@ -43,6 +43,27 @@ export const DESKTOP_SCRIPT = resolve(PLUGIN_ROOT, 'src', 'bin', 'desktop.ps1')
 export const OCR_SCRIPT = resolve(PLUGIN_ROOT, 'src', 'bin', 'ocr.ps1')
 
 /**
+ * The coordinate space every helper call runs in, unless a caller pins a different one.
+ *
+ * This is not a preference, it is the difference between two usable tools and a pair that silently
+ * disagrees by the scale factor. Measured on this machine (1920x1130 at 120 DPI, i.e. 125%): run
+ * DPI-unaware, the helper reports a 1536x904 desktop and `CopyFromScreen` hands back the *physical*
+ * top-left 1536x904 corner of the screen -- one-to-one pixels, but only 80% of the screen in each
+ * direction, so the window's own controls and the taskbar are outside every capture and therefore
+ * invisible to `read`/`find`/`click_text`. The same unaware helper reports `physical` equal to
+ * `logical`, claims scale 1:1, and then `move(400,300)` puts the pointer at physical (500,375):
+ * read coordinates (physical pixels) and click coordinates (logical) differ by exactly 1.25, with
+ * nothing in either number saying so.
+ *
+ * per-monitor-v2 removes all four faults at once, because then one space is both what the pixels are
+ * and what the pointer means. The tray has always pinned this ({@link TRAY_DPI}); this constant is
+ * the same pin for everything else, and it is a default rather than a hard rule so an explicit
+ * `options.dpi` -- or an action's own `-Dpi` parameter, used by `computer_env {action:"dpi"}` to
+ * visit the disagreement on purpose -- still wins.
+ */
+export const HELPER_DPI = 'permonitorv2'
+
+/**
  * The virtual HID keyboard client, built from `components/vhfkey`.
  *
  * This is the transport that matters, and the only one that is a real device. It is a small console
@@ -912,8 +933,16 @@ export async function desktop(action, params = {}, options = {}) {
     args.push(`-${key}`, String(value))
   }
   // Last, so it cannot be shadowed by a `Dpi` key in `params`: the awareness belongs to the call, not
-  // to the action's arguments.
-  if (typeof options.dpi === 'string' && options.dpi !== '') args.push('-Dpi', options.dpi)
+  // to the action's arguments. An explicit `options.dpi` wins; so does an action's own `-Dpi`
+  // parameter, which is how `computer_env {action:"dpi"}` asks for a specific space to inspect;
+  // otherwise the call runs in HELPER_DPI, so captures and input are in one space by default.
+  const hasParamDpi = Object.prototype.hasOwnProperty.call(params, 'Dpi') && String(params.Dpi ?? '') !== ''
+  const pinnedDpi = typeof options.dpi === 'string' && options.dpi !== ''
+    ? options.dpi
+    : hasParamDpi
+      ? null
+      : HELPER_DPI
+  if (pinnedDpi !== null) args.push('-Dpi', pinnedDpi)
 
   try {
     const { stdout } = await run('powershell.exe', args, {
@@ -1231,7 +1260,11 @@ export async function click(spec) {
           count,
         })
       } else {
-        await desktop('click', { X: Math.round(x), Y: Math.round(y), Button: button, Count: count })
+        // A gap of 0 is a real request -- press and release back to back -- so "not given" has to be a
+        // different value from "zero", which is what -1 means here.
+        const clickParams = { X: Math.round(x), Y: Math.round(y), Button: button, Count: count }
+        if (Number.isFinite(spec.gapMs)) clickParams.GapMs = Math.max(0, Math.round(spec.gapMs))
+        await desktop('click', clickParams)
       }
 
       return {

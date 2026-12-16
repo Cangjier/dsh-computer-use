@@ -220,7 +220,6 @@ export function buildPixelSpace(facts = {}) {
   const monitors = Array.isArray(facts.monitors) ? facts.monitors.map(describeRegion) : []
   const scales = new Set(monitors.filter((entry) => entry.scaleX > 0).map((entry) => entry.scaleX))
   const mixedScale = scales.size > 1
-
   if (mixedScale) {
     warnings.push(
       `多显示器缩放不一致（${[...scales].sort((a, b) => a - b).map((value) => `${round(value, 3)}x`).join(' / ')}）：` +
@@ -234,6 +233,14 @@ export function buildPixelSpace(facts = {}) {
   // state every helper process here starts in, and it is not the state a caller would guess.
   const aware = typeof facts.awareness === 'string' && facts.awareness !== '' && facts.awareness !== 'unaware'
   const pointerSpace = aware ? SPACES.physical : SPACES.logical
+
+  // The display's scale is a property of the display, not of the process looking at it: 120 DPI means the
+  // panel draws 1.25 physical pixels per logical one whether or not this process can see it. It is
+  // reported separately from `physicalScaleX` for exactly that reason -- physicalScaleX is the ratio
+  // between two sizes this process measured, and for an aware process that ratio is 1 because it only
+  // ever sees one space. Only an aware process can read the display's DPI at all, though: an unaware one
+  // is told 96 by every API, so there it is null rather than a confident 1.
+  const displayScale = aware ? round(physicalDpi / BASE_DPI, 4) : null
 
   if (!aware && !(round(scaleX, 4) === 1 && round(scaleY, 4) === 1)) {
     warnings.push(
@@ -249,7 +256,12 @@ export function buildPixelSpace(facts = {}) {
     physicalScaleX: round(scaleX),
     physicalScaleY: round(scaleY),
     physicalDpi: round(physicalDpi, 2),
-    logicalDpi: round(logicalDpi, 2),
+    // Null for an aware process rather than 96: in that process there is no logical space to have a DPI,
+    // and reporting 96 next to a physical DPI of 120 described a space that nothing was in. Callers that
+    // need the display's ratio want `displayScale`; callers that need to know which space the pointer is
+    // in want `pointerSpace`.
+    logicalDpi: aware ? null : round(logicalDpi, 2),
+    displayScale,
     pointerSpace,
     awareness: typeof facts.awareness === 'string' && facts.awareness !== '' ? facts.awareness : 'unknown',
     monitors,
@@ -335,6 +347,67 @@ function describeRegion(region) {
     scaleX: round(scaleX),
     scaleY: round(scaleY),
   }
+}
+
+/**
+ * Parse the helper's monitor list into descriptors this model takes.
+ *
+ * The helper reports the rectangle `EnumDisplayMonitors` gave it, and which space that rectangle is in
+ * depends on the helper's DPI awareness — so the conversion has to depend on it too:
+ *
+ * - an **aware** helper is shown physical pixels, so the rectangle *is* the monitor's physical rectangle.
+ *   Multiplying it by `dpi/96` regardless turned this machine's 1920x1130 monitor into 2400x1413;
+ * - an **unaware** helper is shown the scaled rectangle, and there the multiplication is what recovers
+ *   the physical size.
+ *
+ * The monitor's own `logical` rectangle is, by definition, what an unaware process would be shown, so for
+ * an aware helper it is derived from the display's own DPI. That derivation is checked rather than
+ * assumed: here it lands on 1536x904, which is exactly what this monitor reported while the helper was
+ * still unaware.
+ *
+ * @param {object} raw - from the helper's `space` action.
+ * @returns {Array<object>} one `{ primary, logical, physical, dpi }` per display.
+ */
+export function monitorsFromReport(raw) {
+  const aware = typeof raw?.awareness === 'string' && raw.awareness !== '' && raw.awareness !== 'unaware'
+  const monitors = []
+  for (const entry of raw?.monitors ?? []) {
+    let parsed = entry
+    if (typeof entry === 'string') {
+      try {
+        parsed = JSON.parse(entry)
+      } catch {
+        continue
+      }
+    }
+    if (parsed === null || typeof parsed !== 'object') continue
+    const dpi = Number(parsed.dpi) > 0 ? Number(parsed.dpi) : null
+    const displayScale = dpi === null ? null : dpi / BASE_DPI
+    const seen = {
+      x: parsed.logicalX ?? 0,
+      y: parsed.logicalY ?? 0,
+      width: parsed.logicalWidth ?? 0,
+      height: parsed.logicalHeight ?? 0,
+    }
+    const physical = aware || displayScale === null || displayScale <= 0
+      ? { ...seen }
+      : {
+          x: Math.round(seen.x * displayScale),
+          y: Math.round(seen.y * displayScale),
+          width: Math.round(seen.width * displayScale),
+          height: Math.round(seen.height * displayScale),
+        }
+    const logical = aware && displayScale !== null && displayScale > 0
+      ? {
+          x: Math.round(physical.x / displayScale),
+          y: Math.round(physical.y / displayScale),
+          width: Math.round(physical.width / displayScale),
+          height: Math.round(physical.height / displayScale),
+        }
+      : { ...seen }
+    monitors.push({ primary: parsed.primary === true, logical, physical, dpi })
+  }
+  return monitors
 }
 
 /**

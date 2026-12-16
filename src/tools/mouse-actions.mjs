@@ -159,10 +159,24 @@ export function createMouseActions(config, logger) {
       if (typeof args.button === 'string' && args.button !== '') spec.button = args.button
       if (Number.isFinite(Number(args.count))) spec.count = Number(args.count)
       if (args.double === true) spec.double = true
+      if (args.gapMs !== undefined && args.gapMs !== null) {
+        const gapMs = Number(args.gapMs)
+        // -1 is the explicit request for the one-batch form, which is tested rather than assumed.
+        if (!Number.isFinite(gapMs) || gapMs > 2000 || (gapMs < 0 && gapMs !== -1)) {
+          throw new ComputerUseError('computer_mouse click: "gapMs" 要是 0..2000 的毫秒数（按下与抬起之间的间隔），或 -1 表示按下与抬起同一批发送。默认 60。')
+        }
+        spec.gapMs = gapMs
+      }
       if (typeof args.transport === 'string' && args.transport !== '' && args.transport !== 'auto') spec.transport = args.transport
 
       const at = await coreClick(spec)
-      return { action: 'click', button: spec.button ?? 'left', count: spec.double === true ? 2 : spec.count ?? 1, ...at }
+      return {
+        action: 'click',
+        button: spec.button ?? 'left',
+        count: spec.double === true ? 2 : spec.count ?? 1,
+        gapMs: Number.isFinite(spec.gapMs) ? spec.gapMs : 60,
+        ...at,
+      }
     },
 
     /**
@@ -183,6 +197,7 @@ export function createMouseActions(config, logger) {
       if (typeof args.button === 'string' && args.button !== '') options.button = args.button
       if (Number.isFinite(Number(args.count))) options.count = Number(args.count)
       if (args.double === true) options.double = true
+      if (typeof args.gapMs === 'number') options.gapMs = args.gapMs
       if (args.offset !== undefined && args.offset !== null) options.offset = { x: Number(args.offset.x), y: Number(args.offset.y) }
       if (typeof args.transport === 'string' && args.transport !== '' && args.transport !== 'auto') options.transport = args.transport
 

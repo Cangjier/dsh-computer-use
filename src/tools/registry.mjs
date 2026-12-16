@@ -235,6 +235,106 @@ export const REGISTRY = {
         example: { action: 'calibrate' },
         seeAlso: ['dpi', 'computer_screen'],
       },
+      desktop: {
+        summary:
+          'is the desktop this process is looking at the one the user is on: the name of the input desktop and of this thread\'s desktop, whether the shell and a foreground window exist, and a reason when the answer is no.',
+        use: 'before interpreting "the click did nothing" or a pixel diff of exactly 0. On a locked session the input desktop is Winlogon, where injected input is discarded and every capture is of the lock screen; those readings describe a desktop nobody is looking at, and no amount of input plumbing will change them.',
+        required: [],
+        returns:
+          '{ interactive, inputDesktop, threadDesktop, shellWindow, foreground{handle,pid,class,title,rect,topmost,classIsOverlay}, reason } — reason is empty only when interactive is true.',
+        cost: 'one PowerShell spawn, a few hundred milliseconds, read-only.',
+        gotchas: [
+          'interactive:true says the desktop is in front of a user. It does NOT say a particular control will react to a click: an embedded browser pane is a real NX window that shows nothing when clicked.',
+          'A helper on a different desktop than the input desktop can still take a screenshot; that is exactly why this reports both names rather than only succeeding or failing.',
+        ],
+        example: { action: 'desktop' },
+        seeAlso: ['click_guard', 'verify_input', 'computer_mouse'],
+      },
+      click_guard: {
+        summary:
+          'would a click at this point reach the window it is meant for: whether that window holds the foreground, whether the point at those coordinates actually belongs to it, and a named reason when it would not.',
+        use: 'before injecting a click into an application, and whenever a caller needs the difference between "the click missed" and "the click hit something else". It is the read-only half of what computer_mouse {action:"click"} enforces.',
+        required: ['x', 'y'],
+        returns:
+          '{ allow, reason, x, y, expected, foreground{...}, hit{...}, owner{...}, expectedWindow{...} } — hit is the window at the point, owner is its top-level ancestor.',
+        cost: 'one PowerShell spawn, read-only, under a second.',
+        gotchas: [
+          'allow:false is the guard working, not an error. Input goes to the window that holds the foreground, so a click sent while something else is in front damages that something else and still reports success.',
+          'classIsOverlay and topmost are named on purpose: a dashboard-style panel kept on top wins the hit test, can cover the target, and then receives every injected click while the application looks like it is ignoring input.',
+        ],
+        example: { action: 'click_guard', x: 75, y: 142, handle: 1639554 },
+        seeAlso: ['desktop', 'verify_input', 'computer_mouse'],
+      },
+      liveness: {
+        summary:
+          'is the frame buffer moving at all: two captures of one rectangle, a waiting period apart, with both pixel hashes, so "nothing changed" can be read as "this surface is not updating" rather than as "my click did nothing".',
+        use: 'before interpreting any pixel diff, and whenever a screenshot and a screen appear to disagree. It is the check that separates a frozen desktop from an application that is ignoring input.',
+        risk:
+          'MOVES THE POINTER into the middle of the probe band, which is what puts the on-screen cursor inside the measured rectangle. It does not click. It writes two PNGs when a path is given.',
+        required: [],
+        returns:
+          '{ live, reason, waitedSeconds, region, movingProbe, interactive, pixelHashFirst, pixelHashSecond, changedPixels, total, percentChanged, frame1, frame2, desktop{...} } — reason is empty when live is true.',
+        cost: 'two captures and one wait: about waitSeconds plus a second, default 6.',
+        gotchas: [
+          'The default probe is a band just above the taskbar, where a clock repaints every second, and the pointer is parked inside it. Pass a region to watch somewhere else — a rectangle that happens to be static will report live:false while the desktop is perfectly alive.',
+          'The hashes come off the pixel buffer, not the PNG encoder, so hashChanged is a statement about the screen rather than about file framing.',
+          'A live frame buffer says nothing about input: it is one half of the evidence, and verify_input is the other half.',
+        ],
+        example: { action: 'liveness', waitSeconds: 3 },
+        seeAlso: ['desktop', 'verify_input', 'computer_screen'],
+      },
+      point_tree: {
+        summary:
+          'which window owns a screen point, its top-level root, and the ancestor chain between them, plus every other visible window whose rectangle covers that point.',
+        use: 'when a click at a coordinate did something unexpected: the point may belong to the target, to a window covering it, or to a browser control embedded in the target, and those are three different faults that look identical from a pixel count.',
+        required: ['x', 'y'],
+        returns:
+          '{ x, y, hit{handle,pid,class,title,rect,visible,topmost,classIsOverlay}, root, chain[], covering[]?, coveringCount? } — chain runs from the hit window up to the root.',
+        cost: 'one PowerShell spawn, read-only, under a second.',
+        gotchas: [
+          'classIsOverlay marks the shell surfaces that are privileged to sit on top: a dashboard panel that covers the target wins the hit test and then receives every injected click.',
+          'The root is the window a click guard compares against, so root is the field that decides whether the guard would allow a click at this point.',
+        ],
+        example: { action: 'point_tree', x: 960, y: 671, wide: true },
+        seeAlso: ['click_guard', 'desktop'],
+      },
+      clear_path: {
+        summary:
+          'what is standing between a click and its target: every visible window covering the point, with the shell overlays minimized on request and everything else reported and left alone.',
+        use: 'after click_guard refuses a click and names a covering window, or when a dashboard-style overlay is known to be sitting over the target.',
+        risk:
+          'With act:true it MINIMIZES the covering shell overlay windows (ShowWindow SW_MINIMIZE). It never closes, terminates or resizes anything, and it never touches a window that is not a known shell overlay class.',
+        required: ['x', 'y'],
+        returns:
+          '{ acted, cleared, dismissedCount, dismissed[], reportedNotTouchedCount, reportedNotTouched[], beforeOwner, afterOwner, reason } — dismissed is what was minimized; reportedNotTouched is what was named but not touched.',
+        cost: 'one PowerShell spawn, under a second.',
+        gotchas: [
+          'Default is act:false, so the first call only reports. That is deliberate: an action that hides windows should be asked for twice when the caller is unsure.',
+          'A window that is not a known shell overlay class is never acted on, even when it is topmost and covering the point. Hiding someone else\'s window is a decision this plugin will not make on its own, so it reports and hands the decision back.',
+          'cleared is a re-measurement, not a promise: it says the window owning the point changed after the overlays were minimized.',
+        ],
+        example: { action: 'clear_path', x: 73, y: 79, act: true },
+        seeAlso: ['click_guard', 'point_tree', 'computer_mouse'],
+      },
+      verify_input: {
+        summary:
+          'inject one click and measure whether it produced a visible change: the foreground before and after, the pixel difference over a named region, and a verdict that separates a dead desktop from a click that never arrived from a click that arrived at a control that shows nothing.',
+        use: 'when a click has to be proved rather than assumed, and when a pixel diff of 0 has to be explained rather than acted on. It is the only action that answers both halves — that the frame buffer is live and that the click landed.',
+        risk:
+          'INJECTS ONE REAL CLICK at the given coordinates, and writes two PNGs (the before and after captures) beside the screenshot directory. It is the only computer_env action besides verify_pointer that touches the desktop, which is why it is asked for by name rather than run as part of probe.',
+        required: ['x', 'y'],
+        returns:
+          '{ verdict, reason, desktop{...}, dpi{...}, target{x,y,button,gapMs}, cursor, owner{...}, foregroundBefore, foregroundAfter, foregroundStable, region, frame{before,after,pixelHashBefore,pixelHashAfter,hashChanged,total,changedPixels,percentChanged}, inject } — verdict is one of delivered-with-visible-change, delivered-with-no-visible-change, delivered-with-visible-change-foreground-moved, desktop-not-interactive.',
+        cost: 'one PowerShell spawn with two captures and one pixel diff over the region: about a second for a window-sized region.',
+        gotchas: [
+          'delivered-with-no-visible-change does not mean the input channel is broken. Clicking a control in the same window that is known to change — a ribbon tab — is the control that decides between "nothing can be delivered" and "this point shows nothing".',
+          'The pixel hashes come off the pixel buffer rather than the PNG encoder, so hashChanged is a statement about the screen and not about file framing.',
+          'A region that is mostly static makes the percentage a small number for a real change: read changedPixels as well as the percentage.',
+          'If another process is driving the same desktop, it can steal the foreground between the two captures; foregroundStable and foregroundAfter are reported so that a reading taken during a fight can be discarded rather than believed.',
+        ],
+        example: { action: 'verify_input', x: 73, y: 79, region: '38,44,700,700' },
+        seeAlso: ['desktop', 'click_guard', 'computer_mouse'],
+      },
     },
   },
 
@@ -568,6 +668,8 @@ export const REGISTRY = {
           'With a handle the window is raised and checked first, and the click is withheld if the foreground window is not the target — a click sent while another window is in front goes to that other window.',
           'The owner check catches a target that is fully visible but covered: the click would have gone through to whatever is on top.',
           'Double-clicking is requested as a double click rather than two clicks, because a target may not pair two separate presses.',
+          'gapMs defaults to 60: the press and the release go out as two separate input calls so a control that hit-tests on the release sees both. Pass -1 for the one-batch form, which is measured rather than assumed — on NX both forms land.',
+          'A click that reports success has still only been \'\'sent\'\'. To learn whether it produced a visible change, follow it with computer_env {action:"verify_input"} — that is the action that separates a dead desktop from a click that arrived at a control showing nothing.',
         ],
         example: { action: 'click', x: 640, y: 420, handle: 132456, button: 'left' },
         seeAlso: ['click_client', 'computer_locate', 'move'],
